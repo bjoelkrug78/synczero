@@ -16,7 +16,16 @@ static Resp http(int port, const std::string& method, const std::string& path, c
   const size_t he = all.find("\r\n\r\n"); if (he == std::string::npos) return r; r.code = atoi(all.c_str() + 9); r.body = all.substr(he + 4);
   const size_t xl = all.find("X-Line: "); if (xl != std::string::npos && xl < he) r.line = all.substr(xl + 8, all.find('\r', xl) - xl - 8); return r;
 }
-int main() {
+// `test_webdoor serve PORT SECONDS`: a coordinator with a small model and the door on PORT, for a real browser (tests/webdoor_firefox.sh)
+static int serve(int port, int secs) {
+  Config c; c.d = 32; c.layers = 2; c.heads = 2; c.ctx = 24; c.ff = 64; std::map<std::string, std::vector<float>> w; for (auto& s : model_specs(c)) { w[s.name].assign(spec_numel(s), 0.f); init_tensor(c, s.name, w[s.name].data(), w[s.name].size(), 5, 0.08f); }
+  islands::Coordinator co(c, [&](const std::string& n) { return w.at(n).data(); }, 2, 1.0f, 0.0f, 0.5f); co.allow_web = true; co.log = [](const std::string& m) { printf("[islands] %s\n", m.c_str()); fflush(stdout); };
+  std::string text; for (const char* f : {"src/model.hpp", "src/master.hpp", "src/net.hpp"}) { std::ifstream in(f); text.append(std::istreambuf_iterator<char>(in), {}); }
+  islands::WebDoorOpts o; o.dir = "web"; o.text = text; o.min_push_gap_s = 0.5; o.log = co.log; const int ls = net::listen_on("127.0.0.1", port); std::atomic<bool> stop{false}; islands::WebDoor<islands::Coordinator> door(co, o);
+  std::thread t([&] { door.run(ls, stop); }); std::this_thread::sleep_for(std::chrono::seconds(secs)); stop = true; t.join(); printf("arrivals %ld version %ld\n", co.arrivals(), co.version()); return 0;
+}
+int main(int argc, char** argv) {
+  if (argc > 3 && std::string(argv[1]) == "serve") return serve(atoi(argv[2]), atoi(argv[3]));
   Config c; c.d = 32; c.layers = 2; c.heads = 2; c.ctx = 24; c.ff = 64; std::map<std::string, std::vector<float>> w; for (auto& s : model_specs(c)) { w[s.name].assign(spec_numel(s), 0.f); init_tensor(c, s.name, w[s.name].data(), w[s.name].size(), 5, 0.08f); }
   islands::Coordinator co(c, [&](const std::string& n) { return w.at(n).data(); }, 4, 1.0f, 0.0f, 0.5f); co.allow_web = true;   // (nobody else is allowed: the door's visitors are)
   std::string text; for (const char* f : {"src/model.hpp", "src/master.hpp", "src/net.hpp"}) { std::ifstream in(f); text.append(std::istreambuf_iterator<char>(in), {}); }

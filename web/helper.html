@@ -74,3 +74,4 @@ $('go').onclick = () => {
   $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
 };
 </script></body></html>
+<script>if (new URLSearchParams(location.search).get('auto')) setTimeout(() => $('go').click(), 300);</script>
