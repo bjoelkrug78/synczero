@@ -37,11 +37,15 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
+#ifndef __wasi__   // (WebAssembly builds: no processes, locks or priorities - the training core runs in a browser worker; os.hpp keeps what files need)
 #include <sys/file.h>
+#endif
 #include <sys/mman.h>
+#ifndef __wasi__
 #include <sys/resource.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
+#endif
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -199,15 +203,32 @@ inline void set_env(const char* name, const char* value) { setenv(name, value, 1
 inline std::string exe_path() { char b[4096]; const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1); return n > 0 ? std::string(b, (size_t)n) : std::string(); }
 inline std::string home_dir() { const char* h = getenv("HOME"); return h && *h ? h : "."; }
 inline size_t rss_bytes() { FILE* f = fopen("/proc/self/statm", "r"); unsigned long a = 0, b = 0; if (f) { if (fscanf(f, "%lu %lu", &a, &b) != 2) b = 0; fclose(f); } return (size_t)b * (size_t)sysconf(_SC_PAGESIZE); }
+#ifdef __wasi__
+inline double load_average() { return 0; }
+#else
 inline double load_average() { double la[1] = {0}; getloadavg(la, 1); return la[0]; }
+#endif
 inline size_t mem_total_bytes() { FILE* f = fopen("/proc/meminfo", "r"); size_t v = 0; if (f) { char k[64], u[16]; unsigned long long x; while (fscanf(f, "%63s %llu %15s", k, &x, u) >= 2) if (!strcmp(k, "MemTotal:")) { v = (size_t)x * 1024; break; } fclose(f); } return v; }
 inline bool is_tty(int fd) { return isatty(fd) != 0; }
+#ifdef __wasi__
+inline void set_nice(int) {}
+#else
 inline void set_nice(int n) { if (n > 0) setpriority(PRIO_PROCESS, 0, n); }   // this thread and every thread started from now on
+#endif
 inline std::string ram_root() { return "/dev/shm"; }
+#ifdef __wasi__
+inline long user_tag() { return 0; }
+#else
 inline long user_tag() { return (long)getuid(); }
+#endif
 enum class Lock { Held, Busy, Error };
+#ifdef __wasi__
+inline Lock lock_exclusive(int) { return Lock::Held; }
+inline void unlock(int) {}
+#else
 inline Lock lock_exclusive(int fd) { if (flock(fd, LOCK_EX | LOCK_NB) == 0) return Lock::Held; return errno == EWOULDBLOCK ? Lock::Busy : Lock::Error; }
 inline void unlock(int fd) { flock(fd, LOCK_UN); }
+#endif
 inline void die_with_parent() {
 #ifdef __linux__
   prctl(PR_SET_PDEATHSIG, SIGKILL);   // the child ends with the process that started it
@@ -216,6 +237,12 @@ inline void die_with_parent() {
 
 // Child programs: the node starts the leader role and the trainer as programs of their own, asks them to stop (a final snapshot) or ends them.
 struct SpawnOpts { std::string log_file; bool close_fds = false; };
+#ifdef __wasi__
+inline long spawn(const std::string&, const std::vector<std::string>&, const SpawnOpts& = {}) { return -1; }   // (no processes in a browser)
+inline bool reap(long, int* rc = nullptr) { if (rc) *rc = -1; return true; }
+inline void stop(long) {}
+inline void kill_hard(long) {}
+#else
 inline long spawn(const std::string& exe, const std::vector<std::string>& args, const SpawnOpts& o = {}) {
   std::vector<char*> av; for (auto& s : args) av.push_back(const_cast<char*>(s.c_str())); av.push_back(nullptr);
   const pid_t pid = fork(); if (pid < 0) return -1;
@@ -235,6 +262,7 @@ inline bool reap(long pid, int* rc = nullptr) {   // has it ended? (and then for
 }
 inline void stop(long pid) { kill((pid_t)pid, SIGTERM); }
 inline void kill_hard(long pid) { kill((pid_t)pid, SIGKILL); }
+#endif
 #endif
 
 // Replace `to` by `from`. On Linux that works whatever else has `to` open or mapped; Windows refuses while another handle has the file open without share-delete, or a view of it is mapped: it is tried
