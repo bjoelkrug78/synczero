@@ -725,7 +725,17 @@ static int cmd_islands_aggregate() {
   agg.log = [](const std::string& m) { printf("[aggregator] %s\n", m.c_str()); fflush(stdout); };
   { std::string a = opt("--allow", ""), kk; for (size_t i = 0; i <= a.size(); i++) { if (i == a.size() || a[i] == ',') { if (kk.size() == 64) agg.allow.insert(kk); else if (!kk.empty()) { fprintf(stderr, "--allow: '%s' is not a key (64 hex characters)\n", kk.c_str()); return 2; } kk.clear(); } else kk += a[i]; } }
   agg.allow_any = has_flag("--allow-any"); agg.max_stale = (long)optd("--max-stale", 0); agg.alpha = (float)optd("--stale-alpha", 0.5);
+  if (has_flag("--defer")) {   // the day / night cycle: collect all day, merge in the night window of this aggregator's time zone (docs/DAYNIGHT.md)
+    agg.defer = true; agg.spool = opt("--spool", auth::home_dir() + "/.synczero/aggregator-spool"); agg.alpha = (float)optd("--stale-alpha", 0.1); agg.ckpt_s = optd("--checkpoint", 300); agg.merge_gap_s = optd("--merge-gap", 3600);
+    { time_t t0 = time(nullptr); struct tm lt; os::local_time(t0, &lt); agg.tz_offset_min = (int)(lt.tm_gmtoff / 60); }   // (this computer's own time zone, unless the owner says where the region is)
+    if (opt("--tz-offset", "") != "") agg.tz_offset_min = (int)(optd("--tz-offset", 0) * 60);
+    if (opt("--location", "") != "") { const std::string loc = opt("--location", ""); const size_t c1 = loc.find(','); if (c1 != std::string::npos) agg.tz_offset_min = (int)std::lround(atof(loc.c_str() + c1 + 1) / 15.0) * 60; }   // (solar time: 15 degrees of longitude are one hour)
+    const std::string mw = opt("--merge-window", "01:00-05:00"); int h1 = 1, m1 = 0, h2 = 5, m2 = 0; if (sscanf(mw.c_str(), "%d:%d-%d:%d", &h1, &m1, &h2, &m2) != 4) { fprintf(stderr, "--merge-window HH:MM-HH:MM (local time)\n"); return 2; }
+    agg.merge_from_min = h1 * 60 + m1; agg.merge_to_min = h2 * 60 + m2;
+    printf("[aggregator] deferred: it collects updates all day and merges them between %s (UTC%+.1f), spool %s\n", mw.c_str(), agg.tz_offset_min / 60.0, agg.spool.c_str());
+  }
   std::string err; if (!agg.start(err)) { fprintf(stderr, "aggregator: %s\n", err.c_str()); return 1; }
+  agg.plan = islands::WorkPlan(agg.config(), opt("--parts", "all"));   // --parts experts: its helpers are asked to train one expert each, in turn
   const int ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--port", 7210)); if (ls < 0) { perror("aggregator: listen"); return 1; }
   printf("[aggregator] helpers connect to port %d (islands: --coordinator HOST:%d); upstream %s, model at version %ld\n", net::bound_port(ls), net::bound_port(ls), up.c_str(), agg.version());
   std::unique_ptr<islands::WebDoor<islands::Aggregator>> door; std::thread web; int wls = -1;
@@ -808,6 +818,7 @@ static int cmd_islands_serve_holders() {
   front.allow_any = has_flag("--allow-any"); front.max_arrivals = max_arrivals; front.delta_dir = opt("--keep-deltas", ""); if (!front.delta_dir.empty()) std::filesystem::create_directories(front.delta_dir);
   front.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
   front.on_done = [] { DistTrainer::request_stop(); };
+  front.plan = islands::WorkPlan(cfg, opt("--parts", "all"));   // --parts experts: the islands are asked to train one expert each, in turn
   front.window_s = optd("--batch-window", has_flag("--lazy") ? 3.0 : 0.0); front.alpha = (float)optd("--stale-alpha", 0.5); front.max_stale = (long)optd("--max-stale", 0);   // (batching: see HolderFront; the browser door uses it by default)
   const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
   printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());

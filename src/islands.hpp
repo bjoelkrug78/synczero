@@ -35,7 +35,7 @@ namespace swarm::islands {
 // A standing run in OUTER mode takes no corpus and computes no gradient: every step is the next ARRIVAL of an island - its pseudo-gradient, split by shard and staged on the shard's holders (OUTERSTAGE: the Nesterov step
 // with its momentum in the shard's .opt), committed with the same TCOMMIT as training. So it has the lease on the training mode, the working state in the workers' RAM, snapshots (the model is served at the last one),
 // repair of a torn commit and recovery after a change of leader - all of the trainer's. The island front (src/islands.hpp, HolderFront) is where arrivals come from and replies go to.
-struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; long members = 1; /* an aggregator sends the mean of this many helpers */ bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
+struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; long members = 1; /* an aggregator sends the mean of this many helpers */ std::string part = "all"; bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
 struct OuterFeed {
   virtual ~OuterFeed() {}
   virtual bool next(OuterArrival& a, int wait_ms) = 0;                                                     // the next arrival, in the order they came (waits up to wait_ms)
@@ -53,6 +53,7 @@ class Coordinator {
  public:
   Coordinator(Config c, Getter weights, int islands, float outer_lr, float momentum, float alpha, std::string tokenizer = "")
       : c_(c), w_(std::move(weights)), n_((float)std::max(1, islands)), lr_(outer_lr), mom_(momentum), alpha_(alpha), tok_(std::move(tokenizer)) { for (auto& s : model_specs(c_)) v_[s.name].assign(spec_numel(s), 0.f); }
+  WorkPlan plan;   // which part (expert) the next island is asked to train (docs/DAYNIGHT.md)
   long max_stale = 0;   // an arrival that started from weights more than this many outer steps old is refused (the island pulls again): 0 = no limit
   std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
   long version() { std::lock_guard<std::mutex> lk(mu_); return version_; }
@@ -65,17 +66,17 @@ class Coordinator {
     out.clear(); std::istringstream is(line); std::string a, cmd; is >> a >> cmd; if (a != "ISLAND") return "ERR not an island request";
     if (!allow_any && !(allow_web && peer.rfind("web:", 0) == 0) && !(peer.size() == 64 && allow.count(peer))) { log("refused " + (peer.empty() ? std::string("an unsecured connection") : "the key " + peer) + " (the owner allows it with --allow " + (peer.empty() ? "KEY" : peer) + ")"); return peer.empty() ? "ERR not allowed: this connection is not secured, so there is no key to check (between two machines it always is; on ONE machine set SYNCZERO_SECURE=always on both sides)" : "ERR not allowed: your key is '" + peer + "'; the owner adds it with --allow " + peer; }
     if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined at version " + std::to_string(version_)); return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(version_); }
-    if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); return "OK " + std::to_string(version_); }
+    if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); long unit = 0; const std::string part = plan.assign(unit); return "OK " + std::to_string(version_) + " " + part + " " + std::to_string(unit); }
     if (cmd == "PUSH") {
-      long base = -1, members = 1; std::string fmt; double tokens = 0; is >> base >> fmt >> tokens >> members; if (members < 1) members = 1; Tensors d;
+      long base = -1, members = 1; std::string fmt, part = "all"; double tokens = 0; is >> base >> fmt >> tokens >> members >> part; if (members < 1) members = 1; if (!valid_part(c_, part)) return "ERR unknown part: " + part; Tensors d;
       if (fmt != "f32" && !(fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
-      if (!decode_delta(c_, payload, fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model";
+      if (!decode_delta(c_, payload, fmt == "q8", d, part)) return "ERR the pseudo-gradient has the wrong size for this model";
       std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
       const float scale = ((float)members / n_) * stale_weight(stale, alpha_);
       for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
       version_++; arrivals_++; tokens_ += tokens;
-      char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), base, stale, scale, tokens, version_); log(buf);
+      char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s (part %s): base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), part.c_str(), base, stale, scale, tokens, version_); log(buf);
       if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
       return "OK " + std::to_string(version_) + " " + std::to_string(stale) + " " + std::to_string(scale);
     }
@@ -117,6 +118,7 @@ class HolderFront : public OuterFeed {
   std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
   // BATCHING (many helpers, e.g. browsers): arrivals that come within window_s of each other (or until `expect()` helpers have all sent theirs) are combined into ONE outer step: their pseudo-gradients, each weighted by its
   // staleness, are averaged over max(batch, expect()) - the number of helpers that share a round - so that ten helpers move the model by their mean and not ten times as far, and the holders commit once, not ten times.
+  WorkPlan plan;   // which part (expert) the next island is asked to train
   double window_s = 0; size_t max_batch = 64; float alpha = 0.5f; long max_stale = 0; std::function<int()> expect;
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
   double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
@@ -149,12 +151,12 @@ class HolderFront : public OuterFeed {
     if (cmd == "PULL") {
       std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) return "ERR the trainer has not started yet: try again";
       if (cache_ver_ != snap_ || cache_.empty()) { std::string w; if (!pull_(w)) return "ERR cannot read the model from the swarm"; cache_.swap(w); cache_ver_ = snap_; }
-      out = cache_; return "OK " + std::to_string(cache_ver_);
+      out = cache_; long unit = 0; const std::string part = plan.assign(unit); return "OK " + std::to_string(cache_ver_) + " " + part + " " + std::to_string(unit);
     }
     if (cmd == "PUSH") {
-      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens >> p->a.members; if (p->a.members < 1) p->a.members = 1; p->a.payload = payload; p->a.peer = peer;
+      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens >> p->a.members >> p->a.part; if (p->a.members < 1) p->a.members = 1; if (!valid_part(c_, p->a.part)) return "ERR unknown part: " + p->a.part; p->a.payload = payload; p->a.peer = peer;
       if (p->a.fmt != "f32" && !(p->a.fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
-      { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model"; }
+      { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d, p->a.part)) return "ERR the pseudo-gradient has the wrong size for this model"; }
       std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
       if (!cv_.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return p->done || stopping_; })) return "ERR timeout: the swarm did not apply the arrival in time";
       return p->done ? p->reply : std::string("ERR stopping: the coordinator is ending; push to the next one");
@@ -178,16 +180,18 @@ class HolderFront : public OuterFeed {
     }
     cv_.notify_all(); if (keep.empty()) return false;
     double U = 0; for (auto& p : keep) U += (double)p->a.members;   // helpers behind these arrivals (an aggregator's arrival counts for all of its members)
-    const float N = (float)std::max(U, (double)std::max(1, expect ? expect() : 1)); Tensors sum; double tok = 0; bool first = true;
-    double mean_tok = 0; for (auto& p : keep) mean_tok += p->a.tokens; mean_tok = keep.empty() ? 1 : std::max(1.0, mean_tok / U);   // tokens per helper   // (weighted by the tokens each one trained on: a machine that managed half the steps counts half)
+    const float N = (float)std::max(U, (double)std::max(1, expect ? expect() : 1)); Tensors sum; std::map<std::string, double> cover; double tok = 0;
+    double mean_tok = 0; for (auto& p : keep) mean_tok += p->a.tokens; mean_tok = keep.empty() ? 1 : std::max(1.0, mean_tok / U);   // tokens per helper
+    for (auto& sp : model_specs(c_)) sum[sp.name].assign(spec_numel(sp), 0.f);
     for (size_t i = 0; i < keep.size(); i++) {
-      Tensors d; if (!decode_delta(c_, keep[i]->a.payload, keep[i]->a.fmt == "q8", d)) { keep[i]->reply = "ERR the pseudo-gradient has the wrong size"; keep[i]->done = true; keep[i] = nullptr; continue; }
-      const float f = sw[i] * (float)keep[i]->a.members * (float)(std::max(1.0, keep[i]->a.tokens / (double)keep[i]->a.members) / mean_tok) / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
-      for (auto& kv : d) { auto& v = sum[kv.first]; for (size_t k = 0; k < v.size(); k++) v[k] += f * kv.second[k]; } tok += keep[i]->a.tokens; keep[i]->w = f;
+      Tensors d; if (!decode_delta(c_, keep[i]->a.payload, keep[i]->a.fmt == "q8", d, keep[i]->a.part)) { keep[i]->reply = "ERR the pseudo-gradient has the wrong size"; keep[i]->done = true; keep[i] = nullptr; continue; }
+      const float f = sw[i] * (float)keep[i]->a.members * (float)(std::max(1.0, keep[i]->a.tokens / (double)keep[i]->a.members) / mean_tok);   // (divided below: by the helpers that cover each tensor)
+      for (auto& kv : d) { auto& v = sum[kv.first]; for (size_t k = 0; k < v.size(); k++) v[k] += f * kv.second[k]; cover[kv.first] += (double)keep[i]->a.members; } tok += keep[i]->a.tokens; keep[i]->w = f / N;
     }
+    for (auto& kv : sum) { const double cv = cover[kv.first]; if (cv <= 0) continue; const float den = cv >= U ? N : (float)cv; for (auto& x : kv.second) x /= den; }   // (a tensor only some helpers train - an expert - is the mean of those)
     curv_.clear(); for (auto& p : keep) if (p) curv_.push_back(p); if (curv_.empty()) return false;
     std::string pl; for (auto& s : model_specs(c_)) pl.append((const char*)sum.at(s.name).data(), sum.at(s.name).size() * 4);
-    a = OuterArrival(); a.payload = std::move(pl); a.fmt = "f32"; a.base = cur; a.tokens = tok; a.weighted = true; a.peer = curv_.size() == 1 ? curv_[0]->a.peer : std::to_string(curv_.size()) + " helpers"; return true;
+    a = OuterArrival(); a.payload = std::move(pl); a.fmt = "f32"; a.part = "all"; a.base = cur; a.tokens = tok; a.weighted = true; a.peer = curv_.size() == 1 ? curv_[0]->a.peer : std::to_string(curv_.size()) + " helpers"; return true;
   }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
     std::lock_guard<std::mutex> lk(mu_); committed_ = version; const long members = curv_.empty() ? 1 : (long)curv_.size(); arrivals_ += members; tokens_ += a.tokens;
@@ -224,11 +228,12 @@ inline int run_island(const IslandOpts& o) {
   const Config& c = core.c; int done = 0;
   for (; (o.rounds <= 0 || done < o.rounds) && !(o.stop && o.stop->load()); done++) {
     net::Reply p = call("ISLAND PULL", nullptr); if (!p.ok || p.line.rfind("OK", 0) != 0) { o.say("pull failed: " + p.line); return done; }
-    const long ver = atol(p.line.c_str() + 3); if (!core.set_weights(p.payload)) { o.say("the weights have the wrong size"); return done; }
+    const long ver = atol(p.line.c_str() + 3); std::string part = "all"; long unit = 0; { std::istringstream ps(p.line.substr(3)); long vv; ps >> vv >> part >> unit; if (part.empty()) part = "all"; }   // (the reply says which part of the model to train and which work unit this is)
+    if (!core.set_weights(p.payload)) { o.say("the weights have the wrong size"); return done; } core.set_work(part, unit);
     int done_steps = o.local_steps; const float loss = o.round_seconds > 0 ? core.train_for(o.round_seconds, o.batch, o.lr, done_steps) : core.train(o.local_steps, o.batch, o.lr);
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = core.delta(o.q8);
-    net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)done_steps * o.batch * c.ctx), &d);
+    net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)done_steps * o.batch * c.ctx) + " 1 " + core.part(), &d);
     if (r.line.rfind("ERR stale", 0) == 0) { o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
     // (an ERR answer comes back as not ok, so a refusal as too old is recognised by its text, not by r.ok)
     if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }

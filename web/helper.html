@@ -52,10 +52,11 @@ async function run(m) {
   if (ex.hc_init(sh.length, h.body.length, tx.body.length, id.length) !== 0) throw new Error('init: ' + cstr(ex.hc_error())); say('ready; training on ' + (tx.body.length >> 10) + ' KB of text');
   for (let n = 1; ; n++) {
     const t0 = performance.now(); const p = await call(b + '/h/pull' + q, { method: 'POST' }); if (!p.line.startsWith('OK')) { say('waiting: ' + p.line); await new Promise(r => setTimeout(r, 5000)); n--; continue; }
-    const ver = parseInt(p.line.slice(3)); put(p.body); if (ex.hc_set_weights(p.body.length) !== 0) throw new Error('weights: ' + cstr(ex.hc_error()));
+    const pf = p.line.split(' '), ver = parseInt(pf[1]), part = pf[2] || 'all', unit = parseInt(pf[3]) || 0; put(p.body); if (ex.hc_set_weights(p.body.length) !== 0) throw new Error('weights: ' + cstr(ex.hc_error()));
+    put(enc.encode(part)); if (ex.hc_set_work(part.length, unit) !== 0) throw new Error('work: ' + cstr(ex.hc_error())); if (part !== 'all') say('round ' + n + ': training part ' + part + ' (unit ' + unit + ')');
     let loss = NaN, steps = 0; const tb = performance.now(); do { loss = ex.hc_train(2, m.batch, m.lr); steps += 2; if (Number.isNaN(loss)) throw new Error('training: ' + cstr(ex.hc_error())); } while (performance.now() - tb < m.seconds * 1000);   // (a time budget: a slow phone and a fast laptop both take about m.seconds per round; the update counts for the tokens it trained)
     const len = ex.hc_delta(0); if (len < 0) throw new Error('delta: ' + cstr(ex.hc_error())); const d = new Uint8Array(ex.memory.buffer, ex.hc_out(), len).slice();
-    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'f32', 'X-Tokens': String(steps * m.batch * ctx), 'X-Loss': String(loss) }, body: d }); const ans = new TextDecoder().decode(r.body);
+    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'f32', 'X-Part': part, 'X-Tokens': String(steps * m.batch * ctx), 'X-Loss': String(loss) }, body: d }); const ans = new TextDecoder().decode(r.body);
     if (ans.startsWith('ERR too fast')) { await new Promise(r => setTimeout(r, 3000)); continue; }
     if (ans.startsWith('ERR stale')) { say('round ' + n + ' was too old (others were faster); pulling the newest'); continue; }
     if (!ans.startsWith('OK')) { say('round ' + n + ': ' + ans); await new Promise(r => setTimeout(r, 3000)); continue; }

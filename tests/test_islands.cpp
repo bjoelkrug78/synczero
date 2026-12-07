@@ -27,7 +27,7 @@ int main() {
   { Mem g(c); for (auto& [n, v] : g.w) for (size_t i = 0; i < v.size(); i++) v[i] = 1.0f; Mem th(c); for (auto& [n, v] : th.w) for (size_t i = 0; i < v.size(); i++) v[i] = 0.5f;   // delta = 0.5 everywhere
     islands::Coordinator co(c, [&](const std::string& n) { return g.get(n); }, 2, 1.0f, 0.0f, 0.5f); co.allow_any = true; std::string out;
     const std::string r0 = co.handle("ISLAND HELLO a", "", "", out); CHECK(r0.rfind("OK 256 32 2 2 24 64 0", 0) == 0 || r0.rfind("OK 256", 0) == 0);
-    const std::string pull = co.handle("ISLAND PULL", "", "", out); CHECK(pull == "OK 0"); CHECK(out.size() == islands::pack_weights(c, [&](const std::string& n) { return (const float*)g.get(n); }).size());
+    const std::string pull = co.handle("ISLAND PULL", "", "", out); CHECK(pull.rfind("OK 0 all ", 0) == 0); CHECK(out.size() == islands::pack_weights(c, [&](const std::string& n) { return (const float*)g.get(n); }).size());
     const std::string d = islands::encode_delta(c, [&](const std::string& n) { return (const float*)g.get(n); }, [&](const std::string& n) { return (const float*)th.get(n); }, false);
     std::string r = co.handle("ISLAND PUSH 0 f32 100", d, "", out); CHECK(r.rfind("OK 1 0 ", 0) == 0); CHECK(std::fabs(g.get("l0.norm1")[0] - (1.0f - 0.5f * 0.5f)) < 1e-6);   // fresh: weight 1/2
     r = co.handle("ISLAND PUSH 0 f32 100", d, "", out); CHECK(r.rfind("OK 2 1 ", 0) == 0);   // one outer step happened since version 0: stale 1, weight 1/2 * 2^-0.5
@@ -35,7 +35,7 @@ int main() {
     CHECK(co.handle("ISLAND PUSH 7 f32 1", d, "", out).rfind("ERR unknown base", 0) == 0); CHECK(co.handle("ISLAND PUSH 0 f32 1", "xx", "", out).rfind("ERR the pseudo-gradient", 0) == 0);
     CHECK(co.version() == 2 && co.arrivals() == 2 && co.tokens() == 200);
     islands::Coordinator locked(c, [&](const std::string& n) { return g.get(n); }, 2, 1.0f, 0.0f, 0.0f); CHECK(locked.handle("ISLAND PULL", "", "", out).rfind("ERR not allowed", 0) == 0);   // nobody is allowed by default
-    const std::string key(64, 'a'); locked.allow.insert(key); CHECK(locked.handle("ISLAND PULL", "", key, out) == "OK 0"); CHECK(locked.handle("ISLAND PULL", "", std::string(64, 'b'), out).rfind("ERR not allowed", 0) == 0); }
+    const std::string key(64, 'a'); locked.allow.insert(key); CHECK(locked.handle("ISLAND PULL", "", key, out).rfind("OK 0 all ", 0) == 0); CHECK(locked.handle("ISLAND PULL", "", std::string(64, 'b'), out).rfind("ERR not allowed", 0) == 0); }
   // 3) over sockets: two islands, a coordinator, the shared model gets better
   { std::string text; for (const char* f : {"src/model.hpp", "src/master.hpp", "src/net.hpp"}) { std::ifstream in(f); text.append(std::istreambuf_iterator<char>(in), {}); }
     if (text.size() < 50000) { printf("run from the repository root\n"); return 2; }

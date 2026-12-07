@@ -75,9 +75,9 @@ template <class H> class WebDoor {
     if (path == "/h/text") { std::string t = o_.text; if (t.empty() && o_.text_fn) { std::lock_guard<std::mutex> lk(mu_); if (text_cache_.empty() || now_s() - text_at_ > 600) { std::string g; try { g = o_.text_fn(); } catch (std::exception&) {} if (!g.empty()) { text_cache_ = g; text_at_ = now_s(); } } t = text_cache_; } if (t.empty()) return void(reply(fd, 404, "this coordinator has no training text for visitors (--web-data)")); size_t n = std::min(t.size(), o_.text_bytes), off = t.size() > n ? (size_t)(now_s() * 1000) % (t.size() - n + 1) : 0; return void(reply(fd, 200, t.substr(off, n))); }
     if (path == "/h/push" && method == "POST") {
       { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); auto it = last_push_.find(peer); if (it != last_push_.end() && t - it->second < o_.min_push_gap_s) return void(reply(fd, 429, "ERR too fast: wait a moment")); last_push_[peer] = t; if (last_push_.size() > 5000) last_push_.clear(); }
-      const std::string base = header("x-base"), fmt = header("x-fmt"), tok = header("x-tokens"); if (fmt != "q8" && fmt != "f32") return void(reply(fd, 200, "ERR format: q8 or f32"));
-      double norm = 0; if (!plausible(body, fmt == "q8", norm)) { o_.log("an update from " + peer + " was refused: not a number, or far out of line with the others (size " + std::to_string(norm) + ")"); return void(reply(fd, 200, "ERR refused: the update looks wrong")); }
-      const std::string r = h_.handle("ISLAND PUSH " + std::to_string(atol(base.c_str())) + " " + fmt + " " + std::to_string(atof(tok.c_str())), body, who, out);
+      const std::string base = header("x-base"), fmt = header("x-fmt"), tok = header("x-tokens"); std::string part = header("x-part"); if (part.empty()) part = "all"; if (!valid_part(h_.config(), part)) return void(reply(fd, 200, "ERR unknown part")); if (fmt != "q8" && fmt != "f32") return void(reply(fd, 200, "ERR format: q8 or f32"));
+      double norm = 0; if (!plausible(body, fmt == "q8", norm, part)) { o_.log("an update from " + peer + " was refused: not a number, or far out of line with the others (size " + std::to_string(norm) + ")"); return void(reply(fd, 200, "ERR refused: the update looks wrong")); }
+      const std::string r = h_.handle("ISLAND PUSH " + std::to_string(atol(base.c_str())) + " " + fmt + " " + std::to_string(atof(tok.c_str())) + " 1 " + part, body, who, out);
       if (r.rfind("OK", 0) == 0) { std::lock_guard<std::mutex> lk(mu_); { const double l = atof(header("x-loss").c_str()); if (std::isfinite(l) && l > 0 && l < 100) { loss_.push_back((float)l); if (loss_.size() > 150) loss_.pop_front(); } } norms_.push_back(norm); if (norms_.size() > 40) norms_.erase(norms_.begin()); }
       return void(reply(fd, 200, clean(r)));
     }
@@ -92,8 +92,8 @@ template <class H> class WebDoor {
     { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < loss_.size(); i++) { char v[24]; snprintf(v, sizeof v, "%s%.3f", i ? "," : "", (double)loss_[i]); o += v; } } o += "],\"nodes\":"; { std::lock_guard<std::mutex> lk(mu_); if (o_.nodes_fn && now_s() - nodes_at_ > 30) { nodes_at_ = now_s(); try { nodes_cache_ = o_.nodes_fn(); } catch (std::exception&) {} } o += nodes_cache_; } return o + "}";
   }
   // The update must decode, hold only finite numbers, and not be o_.outlier_x times larger than the median of the recent accepted ones.
-  bool plausible(const std::string& payload, bool q8, double& norm) {
-    Tensors d; if (!decode_delta(h_.config(), payload, q8, d)) return false; double s = 0; for (auto& kv : d) for (float x : kv.second) { if (!std::isfinite(x)) return false; s += (double)x * x; } norm = std::sqrt(s);
+  bool plausible(const std::string& payload, bool q8, double& norm, const std::string& part) {
+    Tensors d; if (!decode_delta(h_.config(), payload, q8, d, part)) return false; double s = 0; for (auto& kv : d) for (float x : kv.second) { if (!std::isfinite(x)) return false; s += (double)x * x; } norm = std::sqrt(s);
     std::lock_guard<std::mutex> lk(mu_); if (norms_.size() >= 5) { auto v = norms_; std::sort(v.begin(), v.end()); const double med = v[v.size() / 2]; if (med > 0 && norm > o_.outlier_x * med) return false; } return true;
   }
 };

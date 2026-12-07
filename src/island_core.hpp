@@ -1,6 +1,7 @@
 // What an island needs that has nothing to do with networks: the codecs for the model's weights and for the CHANGE of the weights (the pseudo-gradient), the outer step that applies it, and IslandCore - the local training
 // of one island. Used by `synczero island` / the coordinator (src/islands.hpp) and by the browser's WebAssembly module (web/helper_core.cpp), which has no sockets: so nothing here may include net.hpp.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -24,10 +25,32 @@ inline bool unpack_weights(const Config& c, const std::string& pl, const Getter&
   size_t total = 0; for (auto& s : model_specs(c)) total += spec_numel(s) * 4; if (pl.size() != total) return false;
   size_t off = 0; for (auto& s : model_specs(c)) { memcpy(dst(s.name), pl.data() + off, spec_numel(s) * 4); off += spec_numel(s) * 4; } return true;
 }
+// PARTS (expert islands): an island may train only a PART of the model and send only that part. "all" = everything; "base" = everything that is not an expert (attention, embeddings, norms, routers);
+// "e<J>" = expert J of every block (the tensors lN.eJ.w1 / w3 / w2, or lNgG.eJ.* in a group shard). The parts of different experts do not overlap: their updates need no averaging against each other.
+inline bool part_has(const std::string& part, const std::string& name) {
+  if (part.empty() || part == "all") return true;
+  const size_t p = name.find(".e"); const bool expert = p != std::string::npos && p + 2 < name.size() && isdigit((unsigned char)name[p + 2]);
+  if (part == "base") return !expert;
+  if (part[0] == 'e' && part.size() > 1) return name.find("." + part + ".") != std::string::npos;
+  return false;
+}
+inline bool valid_part(const Config& c, const std::string& part) { if (part == "all" || part == "base") return true; if (part.size() < 2 || part[0] != 'e') return false; for (size_t i = 1; i < part.size(); i++) if (!isdigit((unsigned char)part[i])) return false; return c.experts > 0 && atoi(part.c_str() + 1) < c.experts; }
+// The work an island is given with the model: which part, and a unit number (it seeds the island's batches, so every unit sees other text). A coordinator hands the parts out in turn: with experts, one expert after the other.
+class WorkPlan {
+ public:
+  WorkPlan() {}
+  WorkPlan(const WorkPlan& o) : parts_(o.parts_), n_(o.n_.load()) {}
+  WorkPlan& operator=(const WorkPlan& o) { parts_ = o.parts_; n_ = o.n_.load(); return *this; }
+  WorkPlan(const Config& c, const std::string& mode) { if (mode == "experts" && c.experts > 0) for (int e = 0; e < c.experts; e++) parts_.push_back("e" + std::to_string(e)); }
+  std::string assign(long& unit) { unit = ++n_; return parts_.empty() ? "all" : parts_[(size_t)((unit - 1) % (long)parts_.size())]; }
+ private:
+  std::vector<std::string> parts_; std::atomic<long> n_{0};
+};
 // base - theta, per tensor: raw float32, or int8 with one float scale per tensor (scale = max|d| / 127, rounded half away from zero).
-inline std::string encode_delta(const Config& c, const CGetter& base, const CGetter& theta, bool q8) {
+inline std::string encode_delta(const Config& c, const CGetter& base, const CGetter& theta, bool q8, const std::string& part = "all") {
   std::string o;
   for (auto& s : model_specs(c)) {
+    if (!part_has(part, s.name)) continue;
     const size_t n = spec_numel(s); const float *b = base(s.name), *t = theta(s.name); std::vector<float> d(n); float mx = 0; for (size_t i = 0; i < n; i++) { d[i] = b[i] - t[i]; mx = std::max(mx, std::fabs(d[i])); }
     if (!q8) { o.append((const char*)d.data(), n * 4); continue; }
     const float sc = mx / 127.f; o.append((const char*)&sc, 4);
@@ -35,9 +58,10 @@ inline std::string encode_delta(const Config& c, const CGetter& base, const CGet
   }
   return o;
 }
-inline bool decode_delta(const Config& c, const std::string& pl, bool q8, Tensors& out) {
+inline bool decode_delta(const Config& c, const std::string& pl, bool q8, Tensors& out, const std::string& part = "all") {   // (only the tensors of the part are in `out`)
   size_t off = 0; out.clear();
   for (auto& s : model_specs(c)) {
+    if (!part_has(part, s.name)) continue;
     const size_t n = spec_numel(s); auto& d = out[s.name]; d.resize(n);
     if (!q8) { if (off + n * 4 > pl.size()) return false; memcpy(d.data(), pl.data() + off, n * 4); off += n * 4; continue; }
     if (off + 4 + n > pl.size()) return false; float sc; memcpy(&sc, pl.data() + off, 4); off += 4; for (size_t i = 0; i < n; i++) d[i] = sc * (float)(int8_t)pl[off + i]; off += n;
@@ -63,7 +87,7 @@ class IslandCore {
     data = text; if (data.size() < (size_t)c.ctx * 4 + 64) { err = "too little text to train on"; return false; }
     ntr = data.size() * 9 / 10; for (auto& sp : model_specs(c)) { store_[sp.name].assign(spec_numel(sp), 0.f); base_[sp.name].assign(spec_numel(sp), 0.f); }
     m_ = std::make_unique<Model>(c, [this](const std::string& n) { return store_.at(n).data(); });
-    seed_ = 1469598103934665603ull; for (char ch : id) { seed_ ^= (unsigned char)ch; seed_ *= 1099511628211ull; } seed_ %= 1000000007ull; return true;
+    seed_ = 1469598103934665603ull; for (char ch : id) { seed_ ^= (unsigned char)ch; seed_ *= 1099511628211ull; } seed_ %= 1000000007ull; seed0_ = seed_; return true;
   }
   bool set_weights(const std::string& payload) { if (!unpack_weights(c, payload, [this](const std::string& n) { return store_.at(n).data(); })) return false; for (auto& [n, v] : store_) base_[n] = v; return true; }
   float train(int steps, int batch, float lr) {   // `steps` local steps from the weights set last; returns the last loss
@@ -71,6 +95,7 @@ class IslandCore {
     for (int k = 0; k < steps; k++) {
       m_->zero_grads(); const auto b = tk ? sample_batch_tokens(*tk, data, ntr, c.ctx, batch, seed_, (int)local) : sample_batch(data, ntr, c.ctx, batch, seed_, (int)local); loss = (float)m_->fwd_bwd_groups(b, c.ctx, 1) / batch;
       m_->adam_step(lr_at((int)local + 1, 0, lr)); local++;
+      for (auto& n : frozen_) store_[n] = base_[n];   // (a part island: whatever is not its part is put back, so the next step computes with the shared weights)
     }
     return loss;
   }
@@ -81,9 +106,14 @@ class IslandCore {
     do { loss = train(chunk, batch, lr); steps_done += chunk; } while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds);
     return loss;
   }
-  std::string delta(bool q8) const { return encode_delta(c, [this](const std::string& n) { return (const float*)base_.at(n).data(); }, [this](const std::string& n) { return (const float*)store_.at(n).data(); }, q8); }
+  std::string delta(bool q8) const { return encode_delta(c, [this](const std::string& n) { return (const float*)base_.at(n).data(); }, [this](const std::string& n) { return (const float*)store_.at(n).data(); }, q8, part_); }
+  // The work unit: which part to train (the others stay at the shared weights) and the unit number (other batches for every unit).
+  void set_work(const std::string& part, long unit) { part_ = part.empty() ? "all" : part; unit_ = unit; seed_ = seed0_; for (char ch : std::to_string(unit)) { seed_ ^= (unsigned char)ch; seed_ *= 1099511628211ull; } seed_ %= 1000000007ull; frozen_.clear(); if (part_ != "all") for (auto& kv : store_) if (!part_has(part_, kv.first)) frozen_.push_back(kv.first); }
+  const std::string& part() const { return part_; }
+  const Tensors& current() const { return store_; }
+  const Tensors& shared() const { return base_; }
  private:
-  Tensors store_, base_; std::unique_ptr<Model> m_; uint64_t seed_ = 0;
+  Tensors store_, base_; std::unique_ptr<Model> m_; uint64_t seed_ = 0, seed0_ = 0; std::string part_ = "all"; long unit_ = 0; std::vector<std::string> frozen_;
 };
 
 }  // namespace swarm::islands

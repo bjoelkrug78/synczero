@@ -682,7 +682,8 @@ class DistTrainer {
     Json st = status(); Plan P; std::string err; if (!plan(st, P, err)) throw std::runtime_error("cannot plan a route: " + err);
     const long rid = ++rid_;
     { std::vector<std::function<void()>> jobs; for (auto& n : P.nodes) jobs.push_back([&, n] { call(n, "TZERO " + std::to_string(rid), nullptr, 30000); }); par(jobs); }   // clean slate: no staged updates anywhere
-    islands::Tensors d; if (!islands::decode_delta(cfg_, a.payload, a.fmt == "q8", d)) throw FatalStep("the pseudo-gradient does not fit this model");
+    islands::Tensors d; if (!islands::decode_delta(cfg_, a.payload, a.fmt == "q8", d, a.part)) throw FatalStep("the pseudo-gradient does not fit this model");
+    if (a.part != "all") for (auto& sp : model_specs(cfg_)) if (!d.count(sp.name)) d[sp.name].assign(spec_numel(sp), 0.f);   // (a part: the rest of the model gets a zero update)
     std::string all; { std::vector<std::function<void()>> jobs; std::mutex wm;
       for (auto& hop : P.hops) for (auto& sh : hop.shards) {
         all += (all.empty() ? "" : ",") + sh;
