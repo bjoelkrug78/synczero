@@ -1,6 +1,7 @@
 // What an island needs that has nothing to do with networks: the codecs for the model's weights and for the CHANGE of the weights (the pseudo-gradient), the outer step that applies it, and IslandCore - the local training
 // of one island. Used by `synczero island` / the coordinator (src/islands.hpp) and by the browser's WebAssembly module (web/helper_core.cpp), which has no sockets: so nothing here may include net.hpp.
 #pragma once
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -71,6 +72,13 @@ class IslandCore {
       m_->zero_grads(); const auto b = tk ? sample_batch_tokens(*tk, data, ntr, c.ctx, batch, seed_, (int)local) : sample_batch(data, ntr, c.ctx, batch, seed_, (int)local); loss = (float)m_->fwd_bwd_groups(b, c.ctx, 1) / batch;
       m_->adam_step(lr_at((int)local + 1, 0, lr)); local++;
     }
+    return loss;
+  }
+  // A round with a TIME budget instead of a number of steps: trains until `seconds` have passed (at least one step, in chunks of `chunk` steps), so that a slow machine and a fast one both finish a round in about the same
+  // time; `steps_done` is what it managed (the update's weight is its tokens, so the slow machine counts for what it did).
+  float train_for(double seconds, int batch, float lr, int& steps_done, int chunk = 2) {
+    const auto t0 = std::chrono::steady_clock::now(); float loss = 0; steps_done = 0;
+    do { loss = train(chunk, batch, lr); steps_done += chunk; } while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds);
     return loss;
   }
   std::string delta(bool q8) const { return encode_delta(c, [this](const std::string& n) { return (const float*)base_.at(n).data(); }, [this](const std::string& n) { return (const float*)store_.at(n).data(); }, q8); }

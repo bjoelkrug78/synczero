@@ -178,9 +178,10 @@ class HolderFront : public OuterFeed {
     }
     cv_.notify_all(); if (keep.empty()) return false;
     const float N = (float)std::max<size_t>(keep.size(), (size_t)std::max(1, expect ? expect() : 1)); Tensors sum; double tok = 0; bool first = true;
+    double mean_tok = 0; for (auto& p : keep) mean_tok += p->a.tokens; mean_tok = keep.empty() ? 1 : std::max(1.0, mean_tok / (double)keep.size());   // (weighted by the tokens each one trained on: a machine that managed half the steps counts half)
     for (size_t i = 0; i < keep.size(); i++) {
       Tensors d; if (!decode_delta(c_, keep[i]->a.payload, keep[i]->a.fmt == "q8", d)) { keep[i]->reply = "ERR the pseudo-gradient has the wrong size"; keep[i]->done = true; keep[i] = nullptr; continue; }
-      const float f = sw[i] / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
+      const float f = sw[i] * (float)(std::max(1.0, keep[i]->a.tokens) / mean_tok) / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
       for (auto& kv : d) { auto& v = sum[kv.first]; for (size_t k = 0; k < v.size(); k++) v[k] += f * kv.second[k]; } tok += keep[i]->a.tokens; keep[i]->w = f;
     }
     curv_.clear(); for (auto& p : keep) if (p) curv_.push_back(p); if (curv_.empty()) return false;
@@ -209,7 +210,7 @@ class HolderFront : public OuterFeed {
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 struct IslandOpts {
-  std::string host = "127.0.0.1", id = "island", data, coordinator_key; int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = false;   /* never on its own: updates are float32 (int8 is for inference only) */
+  std::string host = "127.0.0.1", id = "island", data, coordinator_key; double round_seconds = 0; /* > 0: a round is a time budget, not a number of steps */ int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = false;   /* never on its own: updates are float32 (int8 is for inference only) */
   std::function<void(const std::string&)> say = [](const std::string&) {}; const std::atomic<bool>* stop = nullptr;
 };
 // Trains until `rounds` are done (or stop). Returns the number of rounds pushed, -1 on a failure to reach the coordinator.
@@ -223,14 +224,14 @@ inline int run_island(const IslandOpts& o) {
   for (; (o.rounds <= 0 || done < o.rounds) && !(o.stop && o.stop->load()); done++) {
     net::Reply p = call("ISLAND PULL", nullptr); if (!p.ok || p.line.rfind("OK", 0) != 0) { o.say("pull failed: " + p.line); return done; }
     const long ver = atol(p.line.c_str() + 3); if (!core.set_weights(p.payload)) { o.say("the weights have the wrong size"); return done; }
-    const float loss = core.train(o.local_steps, o.batch, o.lr);
+    int done_steps = o.local_steps; const float loss = o.round_seconds > 0 ? core.train_for(o.round_seconds, o.batch, o.lr, done_steps) : core.train(o.local_steps, o.batch, o.lr);
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = core.delta(o.q8);
-    net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)o.local_steps * o.batch * c.ctx), &d);
+    net::Reply r = call("ISLAND PUSH " + std::to_string(ver) + " " + (o.q8 ? "q8" : "f32") + " " + std::to_string((long)done_steps * o.batch * c.ctx), &d);
     if (r.line.rfind("ERR stale", 0) == 0) { o.say("round " + std::to_string(done + 1) + ": the coordinator refused it as too old (" + r.line.substr(4, 60) + "); pulling again"); continue; }
     // (an ERR answer comes back as not ok, so a refusal as too old is recognised by its text, not by r.ok)
     if (!r.ok || r.line.rfind("OK", 0) != 0) { o.say("push failed: " + r.line); return done; }
-    o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(o.local_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
+    o.say("round " + std::to_string(done + 1) + ": trained " + std::to_string(done_steps) + " steps from version " + std::to_string(ver) + " (loss " + std::to_string(loss).substr(0, 5) + "), pushed " + std::to_string(d.size() / 1024) + " KB -> " + r.line.substr(3));
   }
   return done;
 }

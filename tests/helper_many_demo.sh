@@ -3,7 +3,7 @@
 # applied to the swarm with 1 helper, then with K. (Compare helper_auto_demo.sh: one browser, the hand-over of the training.)
 # The browser helper by itself (docs/BROWSER-HELPER.md): the seed (the node with the owner's key) keeps the helper page open; the swarm trains by itself; when a BROWSER (headless Firefox) opens the page,
 # the swarm's own training steps aside and the browser's updates are applied by the shard holders; when the browser is gone the swarm's own training goes on. Needs firefox (skipped without).
-export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47599} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17799} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17798} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_INT8=1 SYNCZERO_HELPER_IDLE_S=25 K=${K:-4} STEPS=${STEPS:-150}
+export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47599} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17799} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17798} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_INT8=1 SYNCZERO_HELPER_IDLE_S=25 K=${K:-4} SECS=${SECS:-8}
 HP=${HP:-17797}; HERE=$(cd "$(dirname "$0")/.." && pwd); D=${D:-/tmp/synczero_helper_auto}; fail=0; NP=(); FF=""
 command -v firefox > /dev/null || { echo "SKIP: no firefox"; exit 0; }
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
@@ -24,7 +24,7 @@ grep -q "browser helpers are welcome" $D/n1.log && ok "the seed keeps the helper
 for i in $(seq 1 60); do [ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$HP/helper)" = 200 ] && break; sleep 1; done
 [ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$HP/helper)" = 200 ] && ok "the page is served" || bad "no page"
 tok() { curl -s http://127.0.0.1:$HP/h/stats | python3 -I -c "import sys,json; print(int(json.load(sys.stdin)['tokens']))"; }
-start_ff() { mkdir -p $D/ff$1; (timeout 400 firefox --headless --profile $D/ff$1 "http://127.0.0.1:$HP/helper?auto=1&steps=$STEPS" > /dev/null 2>&1 &); }
+start_ff() { mkdir -p $D/ff$1; (timeout 400 firefox --headless --profile $D/ff$1 "http://127.0.0.1:$HP/helper?auto=1&seconds=$SECS" > /dev/null 2>&1 &); }
 echo "== one browser"
 start_ff 1; for i in $(seq 1 90); do [ "$(tok)" -gt 0 ] && break; sleep 1; done; sleep 15
 A0=$(tok); sleep 60; A1=$(tok); R1=$(( (A1 - A0) / 60 )); ok "1 helper: $R1 tokens per second applied to the swarm"
