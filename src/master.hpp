@@ -208,6 +208,8 @@ class Master {
   std::atomic<int> repairs_pending_{0};   // shards the reconciler would copy or drop if training did not hold it back (the trainer opens a repair window when there are some)
   bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
   static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
+  // THE INT8 QUALITY GATE (docs/DAYNIGHT.md): with the gate on, an int8 copy is served only for a version whose int8 copy was measured against its float32 original and approved (synczero int8 gate); until one is, the last approved one - or float32 - answers.
+  bool gate_on_ = false; std::set<long> gate_ok_; struct GateRes { long version = -1; bool ok = false; double f32 = 0, q8 = 0, gap = 0; long long at = 0; } gate_res_;
   long long f_ver_ = -1, f_at_ = 0, q_ver_ = -1, q_at_ = 0; long best_f_ = -1, best_q_ = -1; std::map<long long, long long> vt_f_, vt_q_;   // step -> the time (seconds since 1970) that version was first seen: the VERSION NUMBER people see is that time
     // the float32 model's published version and the int8 copy's, each with the time (seconds since 1970, 64 bits: a plain long is 32 bits on Windows) it first appeared here
   std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; bool cool_ = true; std::atomic<bool> cooling_{false}; double cool_t_ = 0, cool_note_t_ = 0; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
@@ -244,7 +246,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -279,6 +281,9 @@ class Master {
       else if (k == "update") { std::string rest; std::getline(f, rest); update::Manifest::parse_line("update" + rest, upd_); }
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
+      else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
+      else if (k == "gateok") { long v = -1; f >> v; if (v >= 0) gate_ok_.insert(v); }
+      else if (k == "gateres") { int ok = 0; f >> gate_res_.version >> ok >> gate_res_.f32 >> gate_res_.q8 >> gate_res_.gap >> gate_res_.at; gate_res_.ok = ok != 0; }
       else if (k == "vstamp") { f >> f_ver_ >> f_at_ >> q_ver_ >> q_at_; if (f_ver_ >= 0) vt_f_[f_ver_] = f_at_; if (q_ver_ >= 0) vt_q_[q_ver_] = q_at_; }
       else if (k == "vt") { std::string w; long long a = 0, b = 0; f >> w >> a >> b; (w == "f" ? vt_f_ : vt_q_)[a] = b; }
       else if (k == "train_intent") { std::string st, rest; f >> st; std::getline(f, rest); std::string why; rest = intent::normalize(rest); intent_on_ = st != "off"; intent_args_ = intent::valid(rest, why) ? rest : ""; }
@@ -661,7 +666,7 @@ class Master {
     }
     if (int8_) {
       std::set<long> cq; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [s, vs] : n.sets) for (long e : vs) if (q8::is_epoch(e)) cq.insert(e);
-      for (auto it = cq.rbegin(); it != cq.rend(); ++it) if (epoch_complete_locked(*it)) { best_q = *it; break; }
+      for (auto it = cq.rbegin(); it != cq.rend(); ++it) { if (gate_on_ && !gate_ok_.count(q8::epoch_version(*it))) continue; if (epoch_complete_locked(*it)) { best_q = *it; break; } }
     }
     best_f_ = best_f; best_q_ = best_q; note_versions_locked();
     long best = best_f;
@@ -704,6 +709,20 @@ class Master {
   }
  public:
   void set_advertise(const std::string& a) { advertise_ = a; }
+  // The owner's gate: {"mode":"on"|"off"} or a result {"version":V,"ok":true,"f32_bpb":..,"int8_bpb":..,"gap":..}
+  Json set_gate(const Json& b, int& code) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (b.get("mode").t == Json::Str) { const bool on = b.get("mode").s == "on"; if (on != gate_on_) { gate_on_ = on; dirty_ = true; update_epoch_locked(); log("int8 quality gate %s", on ? "on: an int8 copy is served only once it has been measured against its float32 original" : "off: every complete int8 copy is served"); } }
+    if (!b.get("version").is_null()) {
+      if (b.get("version").num() < 0) { code = 400; return Json::object().set("ok", false).set("message", "no version"); }
+      gate_res_.version = (long)b.get("version").num(); gate_res_.ok = b.get("ok").b; gate_res_.f32 = b.get("f32_bpb").num(); gate_res_.q8 = b.get("int8_bpb").num(); gate_res_.gap = b.get("gap").num(); gate_res_.at = unix_s();
+      if (gate_res_.ok) { gate_ok_.insert(gate_res_.version); while (gate_ok_.size() > 8) gate_ok_.erase(gate_ok_.begin()); }
+      dirty_ = true; update_epoch_locked();
+      log("int8 gate: version %ld %s (float32 %.4f, int8 %.4f bits per byte, %+.2f%%)", gate_res_.version, gate_res_.ok ? "APPROVED for serving" : "REJECTED: the int8 copy is too much worse than its float32 original", gate_res_.f32, gate_res_.q8, 100.0 * gate_res_.gap);
+    }
+    Json a = Json::array(); for (long v : gate_ok_) a.push((double)v);
+    return Json::object().set("ok", true).set("on", gate_on_).set("approved", a);
+  }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
   // How the experts are loaded: the token slots every expert took (training and serving, since the nodes started), summed over the nodes; share = its part of the block's slots; balance = the busiest expert's share times
@@ -1309,7 +1328,7 @@ class Master {
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("experts", cfg.experts).set("topk", cfg.topk).set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
-    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("int8", int8_).set("training", training_.load());
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("int8_gate", Json::object().set("on", gate_on_).set("version", (double)gate_res_.version).set("ok", gate_res_.ok).set("f32_bpb", gate_res_.f32).set("int8_bpb", gate_res_.q8).set("gap", gate_res_.gap).set("at", (double)gate_res_.at)).set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, epoch_); if (!ok) pipe.set("error", err);
       for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }
@@ -1428,6 +1447,7 @@ class DistBackend : public Backend {
       try { out = m_.set_budget(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }
+    if (method == "POST" && path == "/admin/int8gate") { try { int c2 = 200; Json r = m_.set_gate(Json::parse(body), c2); code = c2; out = r.dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/experts") { out = m_.experts_load().dump(); return true; }
     if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }

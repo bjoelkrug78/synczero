@@ -1,6 +1,7 @@
 // What an island needs that has nothing to do with networks: the codecs for the model's weights and for the CHANGE of the weights (the pseudo-gradient), the outer step that applies it, and IslandCore - the local training
 // of one island. Used by `synczero island` / the coordinator (src/islands.hpp) and by the browser's WebAssembly module (web/helper_core.cpp), which has no sockets: so nothing here may include net.hpp.
 #pragma once
+#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -39,12 +40,19 @@ inline bool valid_part(const Config& c, const std::string& part) { if (part == "
 class WorkPlan {
  public:
   WorkPlan() {}
-  WorkPlan(const WorkPlan& o) : parts_(o.parts_), n_(o.n_.load()) {}
-  WorkPlan& operator=(const WorkPlan& o) { parts_ = o.parts_; n_ = o.n_.load(); return *this; }
-  WorkPlan(const Config& c, const std::string& mode) { if (mode == "experts" && c.experts > 0) for (int e = 0; e < c.experts; e++) parts_.push_back("e" + std::to_string(e)); }
-  std::string assign(long& unit) { unit = ++n_; return parts_.empty() ? "all" : parts_[(size_t)((unit - 1) % (long)parts_.size())]; }
+  WorkPlan(const Config& c, const std::string& mode) { if (mode == "experts" && c.experts > 0) { for (int e = 0; e < c.experts; e++) parts_.push_back("e" + std::to_string(e)); parts_.push_back("base"); } for (auto& p : parts_) { tok_[p] = 0; assigned_[p] = 0; done_[p] = 0; } }   // (the router and the shared layers - "base" - must be trained too, or the experts cannot specialise)
+  WorkPlan(const WorkPlan& o) { *this = o; }
+  WorkPlan& operator=(const WorkPlan& o) { std::lock_guard<std::mutex> a(mu_); std::lock_guard<std::mutex> b(o.mu_); parts_ = o.parts_; tok_ = o.tok_; assigned_ = o.assigned_; done_ = o.done_; mean_ = o.mean_; nd_ = o.nd_; n_ = o.n_; return *this; }
+  // The part that has had the fewest tokens trained so far (counting what is out being trained now): fast and slow helpers, and helpers that come and go, all leave every part with about the same work.
+  std::string assign(long& unit) {
+    std::lock_guard<std::mutex> lk(mu_); unit = ++n_; if (parts_.empty()) return "all"; const double est = std::max(1.0, mean_); std::string best; double bs = 1e300;
+    for (auto& p : parts_) { const double sc = tok_[p] + (double)(assigned_[p] - done_[p]) * est; if (sc < bs - 1e-9) { bs = sc; best = p; } }
+    assigned_[best]++; return best;
+  }
+  void credit(const std::string& part, double tokens) { std::lock_guard<std::mutex> lk(mu_); auto it = tok_.find(part); if (it == tok_.end()) return; it->second += tokens; done_[part]++; nd_++; mean_ += (tokens - mean_) / (double)nd_; }
+  std::map<std::string, double> trained() const { std::lock_guard<std::mutex> lk(mu_); return tok_; }
  private:
-  std::vector<std::string> parts_; std::atomic<long> n_{0};
+  std::vector<std::string> parts_; std::map<std::string, double> tok_; std::map<std::string, long> assigned_, done_; double mean_ = 0; long nd_ = 0; long n_ = 0; mutable std::mutex mu_;
 };
 // base - theta, per tensor: raw float32, or int8 with one float scale per tensor (scale = max|d| / 127, rounded half away from zero).
 inline std::string encode_delta(const Config& c, const CGetter& base, const CGetter& theta, bool q8, const std::string& part = "all") {

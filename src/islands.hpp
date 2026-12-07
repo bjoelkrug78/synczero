@@ -75,7 +75,7 @@ class Coordinator {
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
       const float scale = ((float)members / n_) * stale_weight(stale, alpha_);
       for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
-      version_++; arrivals_++; tokens_ += tokens;
+      version_++; arrivals_++; tokens_ += tokens; plan.credit(part, tokens);
       char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s (part %s): base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), part.c_str(), base, stale, scale, tokens, version_); log(buf);
       if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
       return "OK " + std::to_string(version_) + " " + std::to_string(stale) + " " + std::to_string(scale);
@@ -176,7 +176,7 @@ class HolderFront : public OuterFeed {
       const long stale = cur - p->a.base;
       if (p->a.base < 0 || p->a.base > cur) { p->reply = "ERR stale: unknown base version"; p->done = true; log("an arrival from " + p->a.peer.substr(0, 16) + " refused: its base " + std::to_string(p->a.base) + " is not a version of this run (now " + std::to_string(cur) + ")"); continue; }
       if (max_stale > 0 && stale > max_stale) { p->reply = "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; p->done = true; continue; }
-      p->stale = stale; p->w = stale_weight(stale, alpha); keep.push_back(p); sw.push_back(p->w);
+      p->stale = stale; p->w = stale_weight(stale, alpha); keep.push_back(p); sw.push_back(p->w); plan.credit(p->a.part, p->a.tokens);
     }
     cv_.notify_all(); if (keep.empty()) return false;
     double U = 0; for (auto& p : keep) U += (double)p->a.members;   // helpers behind these arrivals (an aggregator's arrival counts for all of its members)
@@ -194,6 +194,7 @@ class HolderFront : public OuterFeed {
     a = OuterArrival(); a.payload = std::move(pl); a.fmt = "f32"; a.part = "all"; a.base = cur; a.tokens = tok; a.weighted = true; a.peer = curv_.size() == 1 ? curv_[0]->a.peer : std::to_string(curv_.size()) + " helpers"; return true;
   }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
+    if (!a.weighted) plan.credit(a.part, a.tokens);
     std::lock_guard<std::mutex> lk(mu_); committed_ = version; const long members = curv_.empty() ? 1 : (long)curv_.size(); arrivals_ += members; tokens_ += a.tokens;
     char buf[200]; if (a.weighted) snprintf(buf, sizeof buf, "batch of %ld arrival(s) from %.16s (arrivals so far %ld): %.0f tokens -> version %ld", members, a.peer.c_str(), arrivals_, a.tokens, version); else snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
     if (!delta_dir.empty() && !a.weighted) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }

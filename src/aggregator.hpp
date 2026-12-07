@@ -73,7 +73,7 @@ class Aggregator {
         if (max_stale > 0 && stale > max_stale) return "ERR stale: your weights are " + std::to_string(stale) + " versions old (the limit is " + std::to_string(max_stale) + "): pull again";
         const float w = stale_weight(stale, alpha) * (float)std::max(1.0, p->tokens); Acc& ac = acc_[p->part];   // (the sum of w * delta; its weight is the tokens: dividing by the tokens at the merge gives the weighted mean)
         for (auto& sp : model_specs(c_)) if (part_has(p->part, sp.name)) { auto& S = ac.S[sp.name]; if (S.empty()) S.assign(spec_numel(sp), 0.f); const auto& dv = d.at(sp.name); for (size_t k = 0; k < S.size(); k++) S[k] += w * dv[k]; }
-        ac.tok += std::max(1.0, p->tokens); ac.members += p->members; ac.count++; dirty_ = true; long n = 0; for (auto& kv : acc_) n += kv.second.count;
+        ac.tok += std::max(1.0, p->tokens); ac.members += p->members; ac.count++; plan.credit(p->part, p->tokens); dirty_ = true; long n = 0; for (auto& kv : acc_) n += kv.second.count;
         return "OK queued " + std::to_string(n) + " " + std::to_string(top_);
       }
       p->payload = payload; std::unique_lock<std::mutex> lk(mu_); if (!run_) return "ERR stopping: push to the next one"; q_.push_back(p); cv_.notify_all();
@@ -121,7 +121,7 @@ class Aggregator {
         const long stale = L - p->base;
         if (p->base < 0 || p->base > L) { p->reply = "ERR stale: unknown base version"; p->done = true; continue; }
         if (max_stale > 0 && stale > max_stale) { p->reply = "ERR stale: your weights are " + std::to_string(stale) + " versions old (the limit is " + std::to_string(max_stale) + "): pull again"; p->done = true; continue; }
-        p->stale = stale; p->w = stale_weight(stale, alpha); by_part[p->part].push_back(p);
+        p->stale = stale; p->w = stale_weight(stale, alpha); by_part[p->part].push_back(p); plan.credit(p->part, p->tokens);
       }
       cv_.notify_all();
       for (auto& [part, keep] : by_part) {   // one combined update per part

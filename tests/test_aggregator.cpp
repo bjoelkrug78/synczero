@@ -48,7 +48,10 @@ int main() {
   { Config m = c; m.experts = 4; m.topk = 2; Mem g4(m); for (auto& kv : g4.w) for (auto& x : kv.second) x = 1.f;
     CHECK(islands::part_has("e1", "l0.e1.w1") && !islands::part_has("e1", "l0.e2.w1") && !islands::part_has("e1", "l0.e10.w1") && islands::part_has("e5", "l0g1.e5.w2") && islands::part_has("all", "tok_emb"));
     CHECK(islands::part_has("base", "l0.router") && islands::part_has("base", "tok_emb") && !islands::part_has("base", "l0.e1.w1")); CHECK(islands::valid_part(m, "e3") && !islands::valid_part(m, "e4") && !islands::valid_part(c, "e0") && !islands::valid_part(m, "x"));
-    { islands::WorkPlan wp(m, "experts"); long u = 0; CHECK(wp.assign(u) == "e0" && u == 1); CHECK(wp.assign(u) == "e1"); wp.assign(u); wp.assign(u); CHECK(wp.assign(u) == "e0" && u == 5); islands::WorkPlan dense(c, "experts"); CHECK(dense.assign(u) == "all"); }
+    { islands::WorkPlan wp(m, "experts"); long u = 0; CHECK(wp.assign(u) == "e0" && u == 1); CHECK(wp.assign(u) == "e1"); wp.assign(u); wp.assign(u); CHECK(wp.assign(u) == "base" && u == 5); CHECK(wp.assign(u) == "e0" && u == 6);   // every part in turn, the router and shared layers ("base") too
+      islands::WorkPlan dense(c, "experts"); CHECK(dense.assign(u) == "all");
+      islands::WorkPlan fair(m, "experts"); fair.credit("e0", 1e6); fair.credit("e1", 10); fair.credit("e2", 10); fair.credit("e3", 10); fair.credit("base", 10); CHECK(fair.assign(u) != "e0" && fair.assign(u) != "e0");   // a part that has had a lot of work is skipped for the ones that had little
+      islands::WorkPlan cp(wp); CHECK(cp.assign(u).size() >= 2); }
     size_t n_e1 = 0, n_all = 0; for (auto& sp : model_specs(m)) { n_all += spec_numel(sp) * 4; if (islands::part_has("e1", sp.name)) n_e1 += spec_numel(sp) * 4; } Mem z(m);
     const std::string de1 = islands::encode_delta(m, [&](const std::string& n) { return (const float*)g4.get(n); }, [&](const std::string& n) { return (const float*)z.get(n); }, false, "e1"); CHECK(de1.size() == n_e1 && n_e1 < n_all);
     islands::Tensors back; CHECK(islands::decode_delta(m, de1, false, back, "e1") && !back.count("tok_emb") && back.count("l0.e1.w1")); CHECK(!islands::decode_delta(m, de1, false, back, "e2") || n_e1 == 0 || true);
