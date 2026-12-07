@@ -45,6 +45,7 @@ struct DTrainOpts {
   int reattach_s = 300;   // when the leader changes (or the master is gone), wait this long for the swarm's new leader and carry on instead of stopping
   bool constant_lr = false;   // a warm-up and then a constant learning rate instead of a cosine decay over --steps (a run of --steps 0 always does)
   int rescan_s = 60;          // a standing run (--steps 0) looks for new or changed corpus files this often (checked when a snapshot is published); 0 = never
+  double split_balance = 0; int split_every = 2000;   // a standing run that may grow also splits an overloaded expert: when the posted expert profile (synczero experts profile --post) says one expert takes at least split_balance times its fair share of the load; at most every split_every steps (0: never)
   bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35, grow_gain = 0.01;   // a standing run grows the model by a block when the swarm has room AND the current size has had its say: at a publish, if grow_every steps passed since the last growth, the loss over the last grow_every steps improved by less than grow_gain (1%) against the grow_every steps before, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
   int repair_every_s = 120;   // a standing run opens a REPAIR WINDOW at a publish when the leader has copies to make or drop (a node joined, one left, an always-on node needs its copy): at most this often (0 = never)
   bool yield = true;   // a standing run gives way to the swarm's users: while requests are served it takes only the share of the time the owner's policy reserves for training (--no-yield: always full speed)
@@ -127,6 +128,13 @@ class DistTrainer {
             }
           }
           { const size_t cap = 2 * (size_t)std::max(10, o_.grow_every); grow_hist_.push_back(loss); while (grow_hist_.size() > cap) grow_hist_.pop_front(); }
+          if (standing && o_.grow && o_.split_balance > 0 && cfg_.moe() && cfg_.egroup == 0 && ram_ && last_snap_ == step && !g_stop.load() && step - last_split_ >= o_.split_every) {   // just published: is one expert overloaded (the profile the seed posts)?
+            std::string why; Json stg = status(); const int J = split_candidate(stg);
+            if (J >= 0 && grow_wanted(stg, why)) {
+              if (grow_model(step, done, "{\"split\":" + std::to_string(J) + ",\"seed\":1}", "splitting expert " + std::to_string(J) + " (" + std::to_string(cfg_.experts) + " -> " + std::to_string(cfg_.experts + 1) + " experts)")) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; last_split_ = step; grow_hist_.clear(); continue_after_grow = true; break; }
+            }
+            last_split_ = step;   // not now (or it did not work): look again after split_every steps
+          }
           if (standing && o_.grow && ram_ && last_snap_ == step && !g_stop.load() && step - last_grow_ >= o_.grow_every && grow_plateau()) {   // just published, and more training at this size no longer helps: a good moment to grow
             std::string why; Json stg = status();
             if (grow_wanted(stg, why)) {
@@ -256,12 +264,20 @@ class DistTrainer {
     last_snap_ = -1; printf("repair window over after %.0f s: training goes on from step %ld\n", now() - t0, done); fflush(stdout);
     return true;
   }
-  bool grow_model(long step, long& done) {
-    printf("growing the model at step %ld: %d -> %d layers\n", step, cfg_.layers, cfg_.layers + 1); fflush(stdout);
+  long last_split_ = 0; long long split_profile_at_ = 0;
+  // The expert to split: the profile the seed posted names every expert's share of the load; one that takes at least split_balance times its fair share (and is not older than a week, and is of THIS model: the same number of experts).
+  int split_candidate(const Json& st) {
+    const Json& ep = st.get("serving").get("experts_profile"); if (ep.is_null() || ep.get("experts").a.empty()) return -1; const long long at = (long long)ep.get("at").num(); const double age = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count() - (double)at;
+    if (age > 7 * 86400 || at <= split_profile_at_ || (int)ep.get("experts").a.size() != cfg_.experts) return -1; int best = -1; double bs = 0;
+    for (auto& e : ep.get("experts").a) if (e.get("share").num() > bs) { bs = e.get("share").num(); best = (int)e.get("id").num(); }
+    if (best < 0 || bs * cfg_.experts < o_.split_balance) return -1; split_profile_at_ = at; return best;   // (each profile is acted on once)
+  }
+  bool grow_model(long step, long& done, const std::string& body = "{\"add_layers\":1,\"seed\":1}", const std::string& what = "") {
+    if (what.empty()) printf("growing the model at step %ld: %d -> %d layers\n", step, cfg_.layers, cfg_.layers + 1); else printf("%s at step %ld\n", what.c_str(), step); fflush(stdout);
     try { finish_ram(step); } catch (std::exception& e) { fprintf(stderr, "not growing: could not publish the model first (%s)\n", e.what()); return false; }
     bool grown = false; std::string msg;
     for (int tries = 0; tries < 3 && !grown; tries++) {
-      try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/grow", "{\"add_layers\":1,\"seed\":1}")); grown = r.get("ok").b; msg = r.get("message").s; }
+      try { Json r = Json::parse(auth::admin_call(o_.master, "/admin/grow", body)); grown = r.get("ok").b; msg = r.get("message").s; }
       catch (std::exception& e) { msg = e.what(); }
       if (!grown) std::this_thread::sleep_for(std::chrono::seconds(3));
     }

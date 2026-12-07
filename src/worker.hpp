@@ -79,6 +79,7 @@ struct WorkerOpts {
   int http_map = 0;   // the leader's API port (--http-port): forwarded too when the node asks the router; from the internet it serves only what other nodes need (net::api_public_ok)
   bool upnp_force = false;   // --upnp: ask even when nothing says the node is meant to be reached from outside
   bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
+  double expert_profile_every_h = 24;   // on the seed, a swarm that has experts: every this many hours `synczero experts profile --post` says what each expert is expert in (the dashboard shows it, islands train experts on their chunks, the trainer splits an overloaded expert; 0 = never)
   double int8_gate_every_h = 24;   // the int8 quality gate on the seed (the node that holds the owner key): every this many hours it measures the int8 copy against the float32 model (--int8-gate-every; 0 = never)
   int helper_port = 7300;   // the browser-helper door (src/webdoor.hpp) on the node that holds the owner key: 0 = none (--helper-port); the page files are web/ next to the program
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
@@ -138,7 +139,7 @@ class Worker {
       relay_host = relays[0].first; relay_port = relays[0].second;
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
-    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_backups();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_expert_profile(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -553,6 +554,25 @@ class Worker {
         int rc = -1; while (!os::reap(pid, &rc)) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         if (rc == 0) { { std::ofstream f(stamp + ".tmp"); f << (long)wall << "\n"; } os::rename(stamp + ".tmp", stamp); fprintf(stderr, "[worker %s] the int8 quality gate ran (%s/int8gate.log); next in %.4g h\n", net::disp(o_.name).c_str(), o_.dir.c_str(), o_.int8_gate_every_h); }
         else { retry_at = wall + 900; fprintf(stderr, "[worker %s] the int8 quality gate could not run (exit %d, see %s/int8gate.log): again in 15 minutes\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str()); }
+        fflush(stderr);
+      }
+    }).detach();
+  }
+  void supervise_expert_profile() {
+    if (o_.expert_profile_every_h <= 0 || getenv("SYNCZERO_NO_HELPERS")) return;
+    std::thread([this] {
+      const std::string okey = o_.dir + "/owner.key", stamp = o_.dir + "/expertprofile.last", logf = o_.dir + "/expertprofile.log"; double retry_at = 0;
+      for (;;) {
+        for (int i = 0; i < 20; i++) { { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) return; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+        const double wall = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); double last = 0; { std::ifstream f(stamp); f >> last; }
+        if (!fs::exists(okey) || wall - last < o_.expert_profile_every_h * 3600 || wall < retry_at) continue;
+        std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } std::string why; if (http.empty() || !swarm_ready_for_trainer(why)) continue;
+        try { if (Json::parse(net::http_call(http, "GET", "/status")).get("model").get("experts").num() < 2) { retry_at = wall + 3600; continue; } } catch (std::exception&) { continue; }   // (a dense model has no experts to profile)
+        const std::string exe = os::exe_path(); if (exe.empty()) continue;
+        const long pid = os::spawn(exe, {"synczero", "experts", "profile", "--master", http, "--owner-key", okey, "--dir", o_.dir + "/expertprofile", "--post"}, {logf, true}); if (pid <= 0) { retry_at = wall + 900; continue; }
+        int rc = -1; while (!os::reap(pid, &rc)) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (rc == 0) { { std::ofstream f(stamp + ".tmp"); f << (long)wall << "\n"; } os::rename(stamp + ".tmp", stamp); fprintf(stderr, "[worker %s] the experts were profiled (%s/expertprofile.log); next in %.4g h\n", net::disp(o_.name).c_str(), o_.dir.c_str(), o_.expert_profile_every_h); }
+        else { retry_at = wall + 900; fprintf(stderr, "[worker %s] the expert profile could not run (exit %d, see %s/expertprofile.log): again in 15 minutes\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str()); }
         fflush(stderr);
       }
     }).detach();
