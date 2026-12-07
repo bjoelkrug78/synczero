@@ -49,7 +49,7 @@ class Master {
               size_t ram_quota = 0, ram_weights = 0, ram_kv = 0, ram_wcap = 0, read_bytes = 0, rss = 0, fs_free = 0, fs_total = 0; unsigned cores = 0; double load1 = 0; unsigned long fs_id = 0; long hits = 0, misses = 0, prefetched = 0, evictions = 0, stall_ms = 0; size_t wr24 = 0, wbudget = 0; int api_port = 0; bool always_on = false; std::string numc, pk; double bench = 1, avail = 1; long first_wall = 0; std::map<std::string, size_t> data; size_t data_placed = 0; int trainer = 0; };   // trainer: 0 = no owner key on this node, 1 = it can run the swarm's trainer, 2 = it does; data: the chunks of the corpus it holds (name -> size); data_placed: bytes of chunks sent its way since its last heartbeat  // tiers: reported by heartbeat (api_port: where this node serves the dashboard; pk: its public key; bench: GFLOP/s of one thread; avail: how much of the recent time it was there; first_wall: when it first joined)
   struct Sh { bool created = false; long version = 0; bool zero = false; uint64_t gseed = 0; long ostep = -1; };   // zero: a block grown into the running model (created with zero output projections at `version`, optimizer step `ostep`)
   struct Seg { std::string node, host; int port = 0; std::vector<std::string> shards; };  // one pipeline hop
-  struct Session { uint64_t id = 0; std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
+  struct Session { uint64_t id = 0; std::string allow; /* "A<hex>": the experts this request may use (empty: all) */ std::vector<Seg> route; bool route_ok = false; std::vector<Seg> touched; long epoch = -1, version = -1; int moves = 0; };   // epoch: the model version its route computes with (-1: the live model); version: the same as a number (the live model's version too); moves: how often it was moved to another version  // touched: every node that may hold KV for it       // one generation: its route holds its KV caches
 
   explicit Master(const std::string& dir) : dir_(dir) { load(); load_tokenizer(); started_ = now(); if (const char* e = getenv("SYNCZERO_TEST_AVAIL_TAU_S")) avail_tau_s_ = std::max(2.0, atof(e)); }
   // owner_pk_hex: the public key of the swarm's owner (see auth.hpp); "" = an open swarm that has no owner (anyone who can reach it may train, push, administer).
@@ -209,6 +209,8 @@ class Master {
   bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
   static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
   // THE INT8 QUALITY GATE (docs/DAYNIGHT.md): with the gate on, an int8 copy is served only for a version whose int8 copy was measured against its float32 original and approved (synczero int8 gate); until one is, the last approved one - or float32 - answers.
+  struct PartInfo { long long at = 0; long updates = 0; double tokens = 0; }; std::map<std::string, PartInfo> part_info_;   // per part (an expert "e3", "router", "base"): when it was last trained, how many updates and tokens so far - each expert has its own version
+  int serve_experts_m_ = 0; std::map<int, std::vector<float>> tok_table_;   // GATEWAY: with serve_experts_m_ > 0 a request is answered with the experts its prompt needs most (from the profile's token table), the others are not asked
   std::string expertmap_; Json expert_summary_;   // what each expert is expert in (synczero experts profile --post): the whole map (which chunks go to which expert) and a short summary for the status
   bool gate_on_ = false; std::set<long> gate_ok_; struct GateRes { long version = -1; bool ok = false; double f32 = 0, q8 = 0, gap = 0; long long at = 0; } gate_res_;
   long long f_ver_ = -1, f_at_ = 0, q_ver_ = -1, q_at_ = 0; long best_f_ = -1, best_q_ = -1; std::map<long long, long long> vt_f_, vt_q_;   // step -> the time (seconds since 1970) that version was first seen: the VERSION NUMBER people see is that time
@@ -247,7 +249,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -282,6 +284,8 @@ class Master {
       else if (k == "update") { std::string rest; std::getline(f, rest); update::Manifest::parse_line("update" + rest, upd_); }
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
+      else if (k == "serve_experts") { f >> serve_experts_m_; }
+      else if (k == "partver") { std::string pn; PartInfo pi; f >> pn >> pi.at >> pi.updates >> pi.tokens; if (!pn.empty()) part_info_[pn] = pi; }
       else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
       else if (k == "gateok") { long v = -1; f >> v; if (v >= 0) gate_ok_.insert(v); }
       else if (k == "gateres") { int ok = 0; f >> gate_res_.version >> ok >> gate_res_.f32 >> gate_res_.q8 >> gate_res_.gap >> gate_res_.at; gate_res_.ok = ok != 0; }
@@ -728,11 +732,27 @@ class Master {
     if (body.size() > (8u << 20)) { code = 413; return Json::object().set("ok", false).set("message", "the expert map is larger than 8 MB"); }
     Json j; try { j = Json::parse(body); } catch (std::exception& e) { code = 400; return Json::object().set("ok", false).set("message", e.what()); }
     if (j.get("experts").a.empty()) { code = 400; return Json::object().set("ok", false).set("message", "no experts in the map"); }
-    std::lock_guard<std::mutex> lk(mu_); expertmap_ = body; expert_summary_ = Json::object().set("at", (double)unix_s()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size());
+    std::lock_guard<std::mutex> lk(mu_); expertmap_ = body; load_tok_table_locked(j); expert_summary_ = Json::object().set("at", (double)unix_s()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size());
     { std::ofstream f(dir_ + "/expertmap.json.tmp"); f << body; } os::rename(dir_ + "/expertmap.json.tmp", dir_ + "/expertmap.json"); log("EXPERT MAP: %zu experts, %zu chunks assigned (balance %.2f)", j.get("experts").a.size(), j.get("chunks").o.size(), j.get("balance").num());
     return Json::object().set("ok", true).set("experts", (double)j.get("experts").a.size()).set("chunks", (double)j.get("chunks").o.size());
   }
-  std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
+  void load_tok_table_locked(const Json& j) { tok_table_.clear(); for (auto& kv : j.get("tokens").o) { std::vector<float> v; for (auto& x : kv.second.a) v.push_back((float)x.num()); if (!v.empty()) tok_table_[atoi(kv.first.c_str())] = std::move(v); } }
+  // The experts a prompt needs: the profile says, for the commonest tokens, how each token's slots spread over the experts; the prompt's tokens add them up and the m highest are allowed ("A<hex>", one bit per expert). Empty: all experts.
+  std::string allow_for(const std::vector<int>& toks) {
+    std::lock_guard<std::mutex> lk(mu_); const int E = cfg.experts, K = cfg.topk; if (serve_experts_m_ <= 0 || !cfg.moe() || tok_table_.empty() || serve_experts_m_ >= E) return "";
+    std::vector<double> sc(E, 0.0); int seen = 0; for (int t : toks) { auto it = tok_table_.find(t); if (it == tok_table_.end() || (int)it->second.size() != E) continue; seen++; for (int e = 0; e < E; e++) sc[e] += it->second[e]; }
+    if (seen == 0) return ""; const int m = std::max(K, std::min(serve_experts_m_, E)); std::vector<int> ord(E); for (int e = 0; e < E; e++) ord[e] = e; std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+    std::vector<unsigned char> bits((size_t)(E + 7) / 8, 0); for (int i = 0; i < m; i++) bits[(size_t)ord[i] / 8] |= (unsigned char)(1u << (ord[i] % 8)); std::string o = "A"; char b[4]; for (unsigned char c : bits) { snprintf(b, sizeof b, "%02x", c); o += b; } return o;
+  }
+  Json part_update(const Json& b) {   // POST /admin/partver {"parts":{"e3":{"updates":2,"tokens":5120}, ...}}: the islands' coordinator says which parts it just trained
+    std::lock_guard<std::mutex> lk(mu_); const long long now_s = unix_s(); size_t n = 0;
+    for (auto& kv : b.get("parts").o) { if (kv.first.size() > 12) continue; PartInfo& p = part_info_[kv.first]; p.at = now_s; p.updates += (long)kv.second.get("updates").num(); p.tokens += kv.second.get("tokens").num(); n++; if (part_info_.size() > 512) break; }
+    if (n) dirty_ = true; return Json::object().set("ok", true).set("parts", (double)n);
+  }
+  Json parts_json() { Json a = Json::array(); for (auto& [name, p] : part_info_) a.push(Json::object().set("part", name).set("at", (double)p.at).set("updates", (double)p.updates).set("tokens", p.tokens)); return a; }
+  void set_serve_experts(int m) { std::lock_guard<std::mutex> lk(mu_); if (m < 0) m = 0; if (m != serve_experts_m_) { serve_experts_m_ = m; dirty_ = true; log("serving with %s", m ? ("the " + std::to_string(m) + " experts a prompt needs most (the others are not asked)").c_str() : "all experts"); } }
+  int serve_experts() { std::lock_guard<std::mutex> lk(mu_); return serve_experts_m_; }
+  std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); load_tok_table_locked(j); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
   // How the experts are loaded: the token slots every expert took (training and serving, since the nodes started), summed over the nodes; share = its part of the block's slots; balance = the busiest expert's share times
@@ -1183,9 +1203,13 @@ class Master {
     size_t e = h; while (e < route.size() && is_group_seg(route[e])) { int gl = 0, gi = 0; shard_group(route[e].shards.back(), gl, gi); const bool last = gi + 1 >= cfg.groups(); e++; if (last) break; }
     const size_t m = e - h; { static std::atomic<bool> told{false}; if (m > 1 && !told.exchange(true)) log("serving: the groups of a block are computed at the same time on %zu nodes (RUNY)", m); }
     std::vector<net::Reply> reps(m); std::vector<std::thread> th; std::vector<std::string> lists(m);
+    // the rows each expert takes (from the routing in the open record): a group none of whose experts got a row is not asked at all (a request that uses only some experts saves those hops)
+    std::vector<char> idle(m, 0); MoeAct ma0; { const int K = cfg.topk, W = moe_fw(cfg), d0 = cfg.d; ma0.idx.resize((size_t)R * K); ma0.gate.resize((size_t)R * K);
+      if (x.size() == (size_t)R * W * 4) { const float* rec = (const float*)x.data(); for (int r = 0; r < R; r++) { memcpy(&ma0.idx[(size_t)r * K], rec + (size_t)r * W + 3 * d0, K * 4); memcpy(&ma0.gate[(size_t)r * K], rec + (size_t)r * W + 3 * d0 + K, K * 4); }
+        moe_rows_from(cfg, R, ma0); for (size_t i = 0; i < m; i++) { bool any = false; for (auto& sh_ : route[h + i].shards) { int gl = 0, gi = 0; shard_group(sh_, gl, gi); for (int ex = gi * cfg.egroup; ex < std::min(cfg.experts, (gi + 1) * cfg.egroup); ex++) if (!ma0.rows[ex].empty()) any = true; } idle[i] = !any; } } }
     for (size_t i = 0; i < m; i++) { for (auto& sh_ : route[h + i].shards) lists[i] += (lists[i].empty() ? "" : ",") + sh_; { std::lock_guard<std::mutex> lk(mu_); nodes[route[h + i].node].inflight++; } }
     const auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < m; i++) th.emplace_back([&, i] { const Seg& sg = route[h + i]; reps[i] = rpcm(sg.host, sg.port, "RUNY " + cfgs + " " + lists[i] + " " + std::to_string(R) + " " + std::to_string(epoch), &x, 1000, 15000); });
+    for (size_t i = 0; i < m; i++) if (idle[i]) { reps[i].ok = true; reps[i].line = "OK 0"; } else th.emplace_back([&, i] { const Seg& sg = route[h + i]; reps[i] = rpcm(sg.host, sg.port, "RUNY " + cfgs + " " + lists[i] + " " + std::to_string(R) + " " + std::to_string(epoch), &x, 1000, 15000); });
     for (auto& t : th) t.join();
     { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < m; i++) nodes[route[h + i].node].inflight--; }
     for (size_t i = 0; i < m; i++) if (!reps[i].ok) { fseg = h + i; frep = reps[i]; return -1; }
@@ -1279,7 +1303,7 @@ class Master {
         if (!fanned) {
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight++; }
         auto t0 = std::chrono::steady_clock::now();
-        r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list + " " + std::to_string(s.epoch), &x, 1000, 15000);
+        r = rpcm(sg.host, sg.port, "RUN " + std::to_string(s.id) + " " + std::to_string(p0) + " " + std::to_string(n) + " " + cfgs + " " + list + " " + std::to_string(s.epoch) + (s.allow.empty() ? "" : " " + s.allow), &x, 1000, 15000);
         { std::lock_guard<std::mutex> lk(mu_); nodes[sg.node].inflight--; }
         if (r.ok) { st_rpcs++; st_hop_us += (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); long us = atol(r.line.c_str() + 2); st_worker_us += us;
                     long o = single_hop_us_.load(); single_hop_us_.store(o == 0 ? us : o + (us - o) / 8); x = std::move(r.payload); continue; }
@@ -1342,7 +1366,7 @@ class Master {
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("experts", cfg.experts).set("topk", cfg.topk).set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
-    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("experts_profile", expert_summary_).set("int8_gate", Json::object().set("on", gate_on_).set("version", (double)gate_res_.version).set("ok", gate_res_.ok).set("f32_bpb", gate_res_.f32).set("int8_bpb", gate_res_.q8).set("gap", gate_res_.gap).set("at", (double)gate_res_.at)).set("int8", int8_).set("training", training_.load());
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("experts_subset", serve_experts_m_).set("parts", parts_json()).set("experts_profile", expert_summary_).set("int8_gate", Json::object().set("on", gate_on_).set("version", (double)gate_res_.version).set("ok", gate_res_.ok).set("f32_bpb", gate_res_.f32).set("int8_bpb", gate_res_.q8).set("gap", gate_res_.gap).set("at", (double)gate_res_.at)).set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, epoch_); if (!ok) pipe.set("error", err);
       for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }
@@ -1408,7 +1432,7 @@ class DistBackend : public Backend {
   explicit DistBackend(Master& m) : m_(m) {}
   void generate(std::vector<int> toks, int max_new, float temp, int top_k, std::mt19937_64& rng, const std::function<bool(int)>& emit) override {
     if (toks.empty()) toks.push_back(10);
-    auto ses = m_.begin_session(); struct End { Master& m; Master::Session& s; ~End() { m.end_session(s); } } end{m_, ses};
+    auto ses = m_.begin_session(); ses.allow = m_.allow_for(toks); struct End { Master& m; Master::Session& s; ~End() { m.end_session(s); } } end{m_, ses};
     WindowState ws; std::vector<float> lg;   // same window policy as Model::generate => identical output
     m_.req_begin(ses.id, (int)toks.size()); struct Log { Master& m; uint64_t id; std::string err; ~Log() { m.req_end(id, err); } } rlog{m_, ses.id, ""};
     try {
@@ -1463,8 +1487,9 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/int8gate") { try { int c2 = 200; Json r = m_.set_gate(Json::parse(body), c2); code = c2; out = r.dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/partver") { try { out = m_.part_update(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/expertmap") { int c2 = 200; Json r = m_.set_expertmap(body, c2); code = c2; out = r.dump(); return true; }
-    if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); if (!b.get("experts").is_null()) m_.set_serve_experts((int)b.get("experts").num()); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/experts") { out = m_.experts_load().dump(); return true; }
     if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }

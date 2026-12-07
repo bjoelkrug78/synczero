@@ -831,7 +831,22 @@ static int cmd_islands_serve_holders() {
   front.allow_any = has_flag("--allow-any"); front.max_arrivals = max_arrivals; front.delta_dir = opt("--keep-deltas", ""); if (!front.delta_dir.empty()) std::filesystem::create_directories(front.delta_dir);
   front.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
   front.on_done = [] { DistTrainer::request_stop(); };
-  front.plan = islands::WorkPlan(cfg, opt("--parts", "all"));   // --parts experts: the islands are asked to train one expert each, in turn
+  front.plan = islands::WorkPlan(cfg, opt("--parts", "all"));
+  if (opt("--parts", "all") == "cycle") { std::string tzs = opt("--tz-offset", ""); int tz = tzs.empty() ? 0 : (int)(atof(tzs.c_str()) * 60); if (tzs.empty()) { const time_t t0 = time(nullptr); struct tm lt, gt; os::local_time(t0, &lt); gt = lt;
+#ifdef _WIN32
+      gmtime_s(&gt, &t0);
+#else
+      gmtime_r(&t0, &gt);
+#endif
+      gt.tm_isdst = lt.tm_isdst; tz = (int)std::lround(difftime(mktime(&lt), mktime(&gt)) / 60.0); }
+    if (opt("--location", "") != "") { const std::string loc = opt("--location", ""); const size_t c1 = loc.find(','); if (c1 != std::string::npos) tz = (int)std::lround(atof(loc.c_str() + c1 + 1) / 15.0) * 60; }
+    int h1 = 1, m1 = 0, h2 = 5, m2 = 0; if (sscanf(opt("--spine-window", "01:00-05:00").c_str(), "%d:%d-%d:%d", &h1, &m1, &h2, &m2) != 4) { fprintf(stderr, "--spine-window HH:MM-HH:MM (local time)\n"); return 2; }
+    const int f = h1 * 60 + m1, tt = h2 * 60 + m2; front.plan.night = [f, tt, tz] { long long m = ((long long)time(nullptr) / 60 + tz) % 1440; if (m < 0) m += 1440; return f <= tt ? (m >= f && m < tt) : (m >= f || m < tt); };
+    printf("[islands] day / night: the experts are trained by day; between %s (UTC%+.1f) the router and the shared layers are re-tuned with the experts held fixed\n", opt("--spine-window", "01:00-05:00").c_str(), tz / 60.0); }
+  { auto pend = std::make_shared<std::map<std::string, std::pair<long, double>>>(); auto pmu = std::make_shared<std::mutex>(); auto last = std::make_shared<double>(0);   // the parts' versions at the leader: told every few seconds, in one call
+    front.plan.on_credit = [pend, pmu, last, http](const std::string& part, double tokens) { std::map<std::string, std::pair<long, double>> out; { std::lock_guard<std::mutex> lk(*pmu); auto& e = (*pend)[part]; e.first++; e.second += tokens;
+        const double now = (double)std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); if (now - *last < 5) return; *last = now; out.swap(*pend); }
+      Json parts = Json::object(); for (auto& [k, v] : out) parts.set(k, Json::object().set("updates", (double)v.first).set("tokens", v.second)); const std::string body = Json::object().set("parts", parts).dump(); std::thread([http, body] { try { auth::admin_call(http, "/admin/partver", body); } catch (std::exception&) {} }).detach(); }; }   // --parts experts: the islands are asked to train one expert each, in turn
   front.window_s = optd("--batch-window", has_flag("--lazy") ? 3.0 : 0.0); front.alpha = (float)optd("--stale-alpha", 0.5); front.max_stale = (long)optd("--max-stale", 0);   // (batching: see HolderFront; the browser door uses it by default)
   const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
   printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());
@@ -931,7 +946,9 @@ static int cmd_experts_profile() {
     Json ex = Json::array(); const auto sh = gp.shares(); printf("expert profile of version %ld: %d chunks, %.0f token slots, balance %.2f (1.0 = even)\n", version, nch, gp.total, gp.balance());
     for (int e = 0; e < E; e++) { Json tops = Json::array(); std::string line; for (auto& f : gp.favourites(e, top, 4)) { tops.push(show(f.first)); line += " " + show(f.first); }
       ex.push(Json::object().set("id", (double)e).set("share", std::round(sh[e] * 10000) / 10000).set("top", tops)); printf("  expert %d  %5.1f%%  favourite tokens:%s\n", e, 100 * sh[e], line.c_str()); }
-    if (has_flag("--post")) { Json body = Json::object().set("version", (double)version).set("at", (double)auth::unix_now()).set("balance", gp.balance()).set("experts", ex).set("chunks", chunks); const Json r = Json::parse(auth::admin_call(http, "/admin/expertmap", body.dump())); printf("posted to the leader: %s\n", r.dump().c_str()); }
+    Json tokens = Json::object(); { std::vector<std::pair<double, int>> cnt; for (auto& [t, c] : gp.tok) { double n = 0; for (double x : c) n += x; cnt.push_back({n, t}); } std::sort(cnt.begin(), cnt.end(), std::greater<std::pair<double, int>>()); if (cnt.size() > 3000) cnt.resize(3000);
+      for (auto& [n, t] : cnt) { Json sh3 = Json::array(); for (int e = 0; e < E; e++) sh3.push(std::round(gp.tok[t][e] / n * 1000) / 1000); tokens.set(std::to_string(t), sh3); } }   // (the commonest tokens: how their slots spread over the experts - what the gateway adds up for a prompt)
+    if (has_flag("--post")) { Json body = Json::object().set("version", (double)version).set("at", (double)auth::unix_now()).set("balance", gp.balance()).set("experts", ex).set("chunks", chunks).set("tokens", tokens); const Json r = Json::parse(auth::admin_call(http, "/admin/expertmap", body.dump())); printf("posted to the leader: %s\n", r.dump().c_str()); }
     std::filesystem::remove_all(dir); return 0;
   } catch (std::exception& e) { fprintf(stderr, "experts profile: %s\n", e.what()); return 1; }
 }
@@ -1449,12 +1466,14 @@ int main(int argc, char** argv) {
         if (!lf.get("note").s.empty()) printf("%s\n", lf.get("note").s.c_str());
         return 0;
       }
+      if (what == "serve" && k + 2 < A.size() && A[k + 1] == "experts") { const bool all = A[k + 2] == "all"; printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"experts\":") + (all ? "0" : std::to_string(atoi(A[k + 2].c_str()))) + "}").c_str()); return 0; }   // answer each request with the experts its prompt needs most (the profile says which), the others are not asked; `all`: every expert
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
       if (what == "int8gate") {   // synczero ctl [HOST:HTTP] int8gate [on | off]: serve an int8 copy only after it was measured against its float32 original (the seed does that daily)
         if (k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/int8gate", std::string("{\"mode\":\"") + A[k + 1] + "\"}").c_str()); return 0; }
         const Json g = Json::parse(http_call(addr, "GET", "/status")).get("serving").get("int8_gate"); printf("int8 gate: %s; last measured version %ld: float32 %.4f, int8 %.4f bits per byte (%+.2f%%): %s\n", g.get("on").b ? "ON" : "off", (long)g.get("version").num(), g.get("f32_bpb").num(), g.get("int8_bpb").num(), 100 * g.get("gap").num(), g.get("version").num() < 0 ? "never measured" : g.get("ok").b ? "approved" : "rejected"); return 0; }
       if (what == "cool" && k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/cool", std::string("{\"on\":") + (A[k + 1] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // automatic corpus cooling (on by default)
       if (what == "experts") {   // synczero ctl [HOST:HTTP] experts: how evenly the router uses the experts (token slots per expert and block, since the nodes started)
+        if (has_flag("--raw")) { printf("%s\n", auth::admin_call(addr, "/admin/experts", "{}").c_str()); return 0; }   // (the counts themselves, as the leader has them)
         Json r = Json::parse(auth::admin_call(addr, "/admin/experts", "{}")); const int E = (int)r.get("experts").num(); if (E < 2) { puts("this swarm's model has no experts (grow it with: ctl grow --experts N)"); return 0; }
         printf("%d experts, top-%d; token slots per expert since the nodes started (balance 1.0 = perfectly even, %d = one expert does everything)\n", E, (int)r.get("topk").num(), E);
         for (auto& L : r.get("layers").a) { printf("  block %d  balance %.2f  |", (int)L.get("layer").num(), L.get("balance").num()); const double sum = std::max(1.0, L.get("slots").num()); for (auto& c : L.get("counts").a) printf(" %4.1f%%", 100.0 * c.num() / sum); printf("\n"); }

@@ -1871,7 +1871,8 @@ class Worker {
     if (cmd == "RUN") {
       uint64_t sid = strtoull(shard.c_str(), nullptr, 10); int pos, n; Config cf; std::string list;
       long epoch = -1; is >> pos >> n >> cf.vocab >> cf.d >> cf.layers >> cf.heads >> cf.ctx >> FfTok{cf} >> list >> epoch;   // epoch: the version of the model to compute with (absent: the live one)
-      std::string out, err; auto t0 = std::chrono::steady_clock::now();
+      std::vector<char> allow; { std::string al; if ((is >> al) && al.size() > 1 && al[0] == 'A') { allow.assign((size_t)std::max(0, cf.experts), 0); for (int e = 0; e < cf.experts; e++) { const size_t at = 1 + (size_t)(e / 8) * 2; if (at + 2 <= al.size()) { const int byte = (int)strtol(al.substr(at, 2).c_str(), nullptr, 16); allow[e] = (byte >> (e % 8)) & 1; } } } }   // (A<hex>: the experts this request may use)
+      std::string out, err; auto t0 = std::chrono::steady_clock::now(); MoeAllowScope allow_scope(allow.empty() ? nullptr : &allow);
       try { err = run(cf, sid, pos, n, list, payload, out, epoch); } catch (std::exception& e) { err = e.what(); }
       { static const bool fault = [] { const char* e = getenv("SYNCZERO_TEST_FAULT"); return e && std::string(e) == "wrong_compute"; }(); if (fault && out.size() >= 4) out[0] ^= 1; }   // (tests: a node that computes wrongly - the lowest bit of the first float)
       long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();

@@ -48,7 +48,8 @@ class WorkPlan {
     for (auto* v : {&day_, &night_}) for (auto& p : *v) { tok_[p] = 0; assigned_[p] = 0; done_[p] = 0; } cycle_ = mode == "cycle";
   }
   WorkPlan(const WorkPlan& o) { *this = o; }
-  WorkPlan& operator=(const WorkPlan& o) { std::lock_guard<std::mutex> a(mu_); std::lock_guard<std::mutex> b(o.mu_); day_ = o.day_; night_ = o.night_; cycle_ = o.cycle_; night = o.night; tok_ = o.tok_; assigned_ = o.assigned_; done_ = o.done_; mean_ = o.mean_; nd_ = o.nd_; n_ = o.n_; spine_at_ = o.spine_at_; return *this; }
+  WorkPlan& operator=(const WorkPlan& o) { std::lock_guard<std::mutex> a(mu_); std::lock_guard<std::mutex> b(o.mu_); day_ = o.day_; night_ = o.night_; cycle_ = o.cycle_; night = o.night; on_credit = o.on_credit; tok_ = o.tok_; assigned_ = o.assigned_; done_ = o.done_; mean_ = o.mean_; nd_ = o.nd_; n_ = o.n_; spine_at_ = o.spine_at_; return *this; }
+  std::function<void(const std::string& part, double tokens)> on_credit;   // told of every update that was taken in (the leader keeps a version per part)
   std::function<bool()> night;   // set for mode "cycle": is it the spine's time (the merge window)?
   // The part that has had the fewest tokens trained so far (counting what is out being trained now): fast and slow helpers, and helpers that come and go, all leave every part with about the same work.
   std::string assign(long& unit) {
@@ -57,7 +58,7 @@ class WorkPlan {
     for (auto& p : v) { const double sc = tok_[p] + (double)(assigned_[p] - done_[p]) * est; if (sc < bs - 1e-9) { bs = sc; best = p; } }
     assigned_[best]++; return best;
   }
-  void credit(const std::string& part, double tokens) { std::lock_guard<std::mutex> lk(mu_); if (part == "router" || part == "base" || part == "all") spine_at_ = unix_now(); auto it = tok_.find(part); if (it == tok_.end()) return; it->second += tokens; done_[part]++; nd_++; mean_ += (tokens - mean_) / (double)nd_; }
+  void credit(const std::string& part, double tokens) { if (on_credit) on_credit(part, tokens); std::lock_guard<std::mutex> lk(mu_); if (part == "router" || part == "base" || part == "all") spine_at_ = unix_now(); auto it = tok_.find(part); if (it == tok_.end()) return; it->second += tokens; done_[part]++; nd_++; mean_ += (tokens - mean_) / (double)nd_; }
   long long spine() const { std::lock_guard<std::mutex> lk(mu_); return spine_at_; }   // the time (seconds since 1970) the spine - router, attention, embeddings - last changed here: an expert trained against another spine is out of step
   std::map<std::string, double> trained() const { std::lock_guard<std::mutex> lk(mu_); return tok_; }
  private:
