@@ -28,6 +28,7 @@ namespace swarm {
 // so that every place that sends or stores a config carries it without a new field, and a program that does not know arch 1 cannot mistake such a swarm for one of its own (docs/DESIGN.md, "Llama-style blocks").
 struct Config {
   int vocab = 256, d = 64, layers = 4, heads = 4, ctx = 64, ff = 256, arch = 0;
+  int split = -1;   // transient, only in the configs of a growth step (ffs "s<J>"): the new config was made by splitting expert J (src/grow.hpp); never stored
   int egroup = 0;   // mixture of experts: experts per GROUP SHARD (a shard "l3g1" of its own, placed on any node); 0 = all experts in the block's shard
   int groups() const { return egroup > 0 && experts > 0 ? (experts + egroup - 1) / egroup : 0; }
   int experts = 0, topk = 0;   // mixture of experts (src/moe.hpp, docs/DESIGN.md): every block's MLP is `experts` parallel MLPs of which each token uses the best `topk`; 0 = an ordinary dense MLP
@@ -39,12 +40,12 @@ struct Config {
   int kvd() const { return kv_heads() * hd(); }      // width of the keys (and of the values) of a position
   int qkv_w() const { return d + 2 * kvd(); }        // width of a packed row [q | k | v]
 };
-inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : "") + (c.moe() ? "x" + std::to_string(c.experts) + "t" + std::to_string(c.topk) + (c.egroup > 0 ? "g" + std::to_string(c.egroup) : "") : ""); }
+inline std::string ffs(const Config& c) { return std::to_string(c.ff) + (c.arch ? "+a" + std::to_string(c.arch) + (c.kvh > 0 && c.kvh != c.heads ? "k" + std::to_string(c.kvh) : "") : "") + (c.moe() ? "x" + std::to_string(c.experts) + "t" + std::to_string(c.topk) + (c.egroup > 0 ? "g" + std::to_string(c.egroup) : "") + (c.split >= 0 ? "s" + std::to_string(c.split) : "") : ""); }
 struct FfTok { Config& c; };   // `is >> FfTok{cfg}` reads what ffs() wrote
 inline std::istream& operator>>(std::istream& is, FfTok t) {
-  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; t.c.experts = 0; t.c.topk = 0; t.c.egroup = 0; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
+  std::string w; if (!(is >> w)) return is; t.c.ff = atoi(w.c_str()); t.c.arch = 0; t.c.kvh = 0; t.c.experts = 0; t.c.topk = 0; t.c.egroup = 0; t.c.split = -1; const size_t p = w.find("+a"); if (p != std::string::npos) t.c.arch = atoi(w.c_str() + p + 2);
   const size_t k = w.find('k', p == std::string::npos ? 0 : p); if (k != std::string::npos) t.c.kvh = atoi(w.c_str() + k + 1);
-  const size_t x = w.find('x'); if (x != std::string::npos) { t.c.experts = atoi(w.c_str() + x + 1); const size_t tt = w.find('t', x); if (tt != std::string::npos) { t.c.topk = atoi(w.c_str() + tt + 1); const size_t gg = w.find('g', tt); if (gg != std::string::npos) t.c.egroup = atoi(w.c_str() + gg + 1); } } return is;
+  const size_t x = w.find('x'); if (x != std::string::npos) { t.c.experts = atoi(w.c_str() + x + 1); const size_t tt = w.find('t', x); if (tt != std::string::npos) { t.c.topk = atoi(w.c_str() + tt + 1); const size_t gg = w.find('g', tt); if (gg != std::string::npos) t.c.egroup = atoi(w.c_str() + gg + 1); const size_t ss = w.find('s', tt); if (ss != std::string::npos) t.c.split = atoi(w.c_str() + ss + 1); } } return is;
 }
 
 inline std::string lname(int l, const char* s) { return "l" + std::to_string(l) + "." + s; }

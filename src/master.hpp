@@ -827,8 +827,12 @@ class Master {
   // every block shard. One fresh copy of each existing shard is prepared (GROWSTAGE) and only when ALL are ready are they committed, so a failure
   // before that changes nothing; every shard goes up one version (the other replicas fall behind and are repaired by the usual FETCH). The model is out
   // of service (503) meanwhile. Not covered: a leader change or a worker crash in the middle of the commit phase (run it again).
-  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0, int experts = 0, int topk = 2, int egroup = 0) {
-    if (egroup) {
+  bool grow(int add_layers, int new_ff, uint64_t gseed, std::string& msg, int widen = 0, int experts = 0, int topk = 2, int egroup = 0, int split = -1) {
+    if (split >= 0) {
+      if (!cfg.moe() || cfg.egroup > 0 || split >= cfg.experts || cfg.experts >= 256 || add_layers || new_ff || widen || experts || egroup) { msg = "--split-expert J (0..experts-1) copies expert J of every block into a new expert, in a model that has its experts inside its blocks (not in group shards); it is done on its own"; return false; }
+      std::string old; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 2) old += (old.empty() ? "" : ", ") + nm; }
+      if (!old.empty()) { msg = "these nodes run a release older than 0.7: " + old + " (update them first)"; return false; }
+    } else if (egroup) {
       if (!cfg.moe() || cfg.egroup > 0 || egroup < 1 || egroup >= cfg.experts || add_layers || new_ff || widen || experts) { msg = "--expert-group G (1 .. experts-1) moves the experts of a swarm that has them inside its blocks into group shards; it is done on its own, once"; return false; }
       std::string old; { std::lock_guard<std::mutex> lk(mu_); for (auto& [nm, n] : nodes) if (alive(n) && n.proto < 2) old += (old.empty() ? "" : ", ") + nm; }
       if (!old.empty()) { msg = "these nodes run a release older than 0.7: " + old + " (update them first)"; return false; }
@@ -841,7 +845,7 @@ class Master {
     if (new_ff == cfg.ff) new_ff = 0;
     if (maintenance_ || training_) { msg = "a weight update (push, training or another growth) is in progress"; return false; }
     if (!quorum_) { msg = "no quorum: most electable nodes are not reachable"; return false; }
-    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen); if (experts) { nc.experts = experts; nc.topk = topk; } if (egroup) nc.egroup = egroup;
+    Config oc = cfg, nc = cfg; nc.layers += add_layers; if (new_ff) nc.ff = new_ff; if (widen) nc = widened_config(oc, widen); if (experts) { nc.experts = experts; nc.topk = topk; } if (egroup) nc.egroup = egroup; if (split >= 0) { nc.experts = cfg.experts + 1; nc.split = split; }
     if (!consistent(msg)) return false;
     { std::string m2; set_maintenance(true, m2); }
     long V = 0; std::vector<std::pair<std::string, Node>> holders; std::string why;
@@ -869,7 +873,7 @@ class Master {
       if (!ok) { msg = "growth is incomplete: committing " + shard + " failed (" + last + "); the model stays out of service, run the same command again"; log("GROW incomplete: %s", msg.c_str()); return false; }
     }
     { std::lock_guard<std::mutex> lk(mu_);   // the new model: configuration, one version up everywhere, the new blocks to be created
-      cfg = nc;
+      cfg = nc; cfg.split = -1;
       for (auto& [shard, n] : staged) { sh[shard].version = newver; nodes[n.name].shards[shard] = newver; if (egroup) { sh[shard].created = true; sh[shard].zero = false; } }
       for (int l = oc.layers; l < nc.layers; l++) for (int gi = -1; gi < nc.groups(); gi++) { Sh& g = sh["l" + std::to_string(l) + (gi >= 0 ? "g" + std::to_string(gi) : std::string())]; g.created = false; g.version = newver; g.zero = true; g.gseed = gseed; g.ostep = ostep; }   // (the block's shard and, with experts in group shards, its groups)
       save(); }
@@ -1477,7 +1481,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/grow") {
-      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0), (int)b.get("experts").num(0), (int)b.get("topk").num(2), (int)b.get("egroup").num(0)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
+      try { Json b = Json::parse(body); std::string msg; bool ok = m_.grow((int)b.get("add_layers").num(0), (int)b.get("ff").num(0), (uint64_t)b.get("seed").num(1), msg, (int)b.get("widen").num(0), (int)b.get("experts").num(0), (int)b.get("topk").num(2), (int)b.get("egroup").num(0), (int)b.get("split").num(-1)); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
       catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
       return true;
     }

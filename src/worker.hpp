@@ -1394,7 +1394,7 @@ class Worker {
     if (ram_active_) return "the training state is in RAM: finish the training run first";
     if (version(shard) != newver - 1) return "shard " + shard + " is at version " + std::to_string(version(shard)) + ", expected " + std::to_string(newver - 1);
     if (nc.egroup > 0 && oc.egroup == 0 && oc.moe() && shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1])) return grow_stage_convert(shard, newver, oc, nc, ostep);
-    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && (nc.ff != oc.ff || nc.moe() != oc.moe()));
+    const bool block = shard.size() > 1 && shard[0] == 'l' && isdigit((unsigned char)shard[1]), resize = nc.d != oc.d || (block && (nc.ff != oc.ff || nc.moe() != oc.moe() || nc.experts != oc.experts));
     ostep = -1; std::string o = fs::exists(path(shard, ".opt")) ? read_nocache(path(shard, ".opt")) : "";
     if (o.size() >= 24) { uint64_t tt; memcpy(&tt, o.data() + 8, 8); ostep = (long)tt; }
     std::string err;

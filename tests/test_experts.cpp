@@ -1,6 +1,7 @@
 // The expert profile (src/expert_profile.hpp): exact counts of what the router does, the same on every run; favourites and the best expert of a text from synthetic counts.
 #include <cstdio>
 #include "expert_profile.hpp"
+#include "grow.hpp"
 using namespace swarm;
 static int fails = 0, checks = 0;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -21,5 +22,16 @@ int main() {
   ExpertProfile h; h.init(2, 1); h.slots = {10, 30}; h.total = 40; h.tok[5] = {0, 20}; h.tok[6] = {10, 10}; h.tok[7] = {0, 2};
   { const auto f = h.favourites(1, 5, 4); CHECK(f.size() == 2 && f[0].first == 5 && f[1].first == 6); CHECK(std::fabs(f[0].second - (1.0 / 0.75)) < 1e-12); CHECK(h.favourites(0, 5, 4).size() == 1 && h.favourites(0, 5, 4)[0].first == 6); }
   { double sh = 0; CHECK(best_expert({0.1, 0.6, 0.3}, &sh) == 1 && sh == 0.6); CHECK(best_expert({0.4, 0.4, 0.2}) == 0); }
+  // splitting an expert (src/grow.hpp, GrowSpec::split): a model with one more expert, the new one a (slightly off) copy of expert J with a copy of J's router column; everything else exactly as it was
+  { GrowSpec g; g.split = 1; TensorMap old; for (auto& kv : w) old[kv.first] = kv.second; const Config nc = grown_config(c, g); CHECK(nc.experts == 5 && nc.split == 1 && nc.topk == 2);
+    const TensorMap nw = grow_tensors(c, g, old, true, 5), nm = grow_tensors(c, g, old, false, 5); for (auto& sp : model_specs(nc)) CHECK(nw.at(sp.name).size() == spec_numel(sp));
+    bool same = true; double worst = 0; for (auto& sp : model_specs(c)) { if (sp.name.find(".router") != std::string::npos) continue; same &= nw.at(sp.name) == old.at(sp.name); } CHECK(same);   // (the old experts, attention, embeddings: bit for bit)
+    for (int l = 0; l < c.layers; l++) { const auto& a = old.at("l" + std::to_string(l) + ".e1.w1"); const auto& b = nw.at("l" + std::to_string(l) + ".e4.w1"); for (size_t i = 0; i < a.size(); i++) worst = std::max(worst, (double)std::fabs(b[i] - a[i]) / (std::fabs(a[i]) + 1e-12)); }
+    CHECK(worst <= 0.0101);                                                        // a copy, within the relative noise
+    { const auto& r0 = old.at("l0.router"); const auto& r1 = nw.at("l0.router"); bool cols = r1.size() == r0.size() / 4 * 5; for (size_t i = 0; i < r0.size() / 4 && cols; i++) { for (int e = 0; e < 4; e++) cols &= r1[i * 5 + e] == r0[i * 4 + e]; cols &= std::fabs(r1[i * 5 + 4] - r0[i * 4 + 1] * 0.96f) < 1e-6f; } CHECK(cols); }
+    { double sum = 0; for (float f : nm.at("l0.e4.w1")) sum += std::fabs(f); CHECK(sum == 0); }   // Adam's moments: the new expert starts at zero
+    std::map<std::string, std::vector<float>> w5; for (auto& kv : nw) w5[kv.first] = kv.second; Model m5(nc, [&](const std::string& n) { return w5.at(n).data(); }); std::vector<int> seq(c.ctx + 1); for (int k = 0; k <= c.ctx; k++) seq[k] = (unsigned char)text[k];
+    const double l4 = m.fwd_bwd(seq.data(), c.ctx, 0.f), l5 = m5.fwd_bwd(seq.data(), c.ctx, 0.f); CHECK(std::isfinite(l5) && std::fabs(l5 - l4) < 1.0);   // (not function-preserving: the router may send a token to the copy instead of another expert)
+    CHECK(ffs(nc) == ffs(c).substr(0, ffs(c).size()) + "s1" || ffs(nc).find("x5t2s1") != std::string::npos); Config rd; std::istringstream is("64 " + ffs(nc)); (void)rd; }
   printf("%d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }

@@ -601,9 +601,9 @@ static void print_status(Cluster& cl) {
 // grow SRC DST: write a NEW model directory that computes exactly what SRC computes but has more layers and/or a wider MLP. With --ckpt the
 // checkpoint of a training run is grown as well (weights, Adam moments, step), so `train` can continue on the grown model.
 static int cmd_grow(const std::string& src, const std::string& dst) {
-  GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0); g.widen = (int)optd("--widen", 0); g.experts = (int)optd("--experts", 0); g.topk = (int)optd("--topk", 2); g.expert_group = (int)optd("--expert-group", 0);
+  GrowSpec g; g.add_layers = (int)optd("--add-layers", 0); g.at = (int)optd("--at", -1); g.new_ff = (int)optd("--ff", 0); g.widen = (int)optd("--widen", 0); g.experts = (int)optd("--experts", 0); g.topk = (int)optd("--topk", 2); g.expert_group = (int)optd("--expert-group", 0); g.split = (int)optd("--split-expert", -1);
   const uint64_t seed = (uint64_t)optd("--seed", 1); const std::string ck = opt("--ckpt", ""), out_ck = opt("--out-ckpt", "");
-  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff && !g.widen && !g.experts && !g.expert_group)) { fprintf(stderr, "usage: synczero grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--widen K | --experts N [--topk K] | --expert-group G] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
+  if (src.empty() || dst.empty() || (!g.add_layers && !g.new_ff && !g.widen && !g.experts && !g.expert_group && g.split < 0)) { fprintf(stderr, "usage: synczero grow SRC_DIR NEW_DIR [--add-layers N [--at POS]] [--ff NEW_FF] [--widen K | --experts N [--topk K] | --expert-group G | --split-expert J] [--ckpt DIR --out-ckpt DIR] [--seed S]\n"); return 1; }
   if (!ck.empty() && out_ck.empty()) { fprintf(stderr, "--ckpt needs --out-ckpt (where the grown checkpoint goes)\n"); return 1; }
   if (std::filesystem::exists(dst + "/cluster.txt")) { fprintf(stderr, "%s already holds a model: grow writes a NEW directory\n", dst.c_str()); return 1; }
   Cluster cl; cl.open(src, true);   // RAM-resident: the source is never modified
@@ -612,7 +612,7 @@ static int cmd_grow(const std::string& src, const std::string& dst) {
   TensorMap w, mm, vv; for (auto& [n, q] : m.p) { w[n].assign(q.w, q.w + q.n); if (!ck.empty()) { mm[n] = q.m; vv[n] = q.v; } }
   const Config nc = grown_config(cl.cfg, g);
   TensorMap gw = grow_tensors(cl.cfg, g, w, true, seed);
-  Cluster::create(dst, nc, (int)cl.nodes.size());
+  { Config stored = nc; stored.split = -1; Cluster::create(dst, stored, (int)cl.nodes.size()); }
   Cluster out; out.open(dst, true); Model m2(nc, out.resolver());
   for (auto& [n, q] : m2.p) memcpy(q.w, gw.at(n).data(), q.n * sizeof(float));
   if (!ck.empty()) {
@@ -730,7 +730,13 @@ static int cmd_islands_aggregate() {
   agg.allow_any = has_flag("--allow-any"); agg.max_stale = (long)optd("--max-stale", 0); agg.alpha = (float)optd("--stale-alpha", 0.5);
   if (has_flag("--defer")) {   // the day / night cycle: collect all day, merge in the night window of this aggregator's time zone (docs/DAYNIGHT.md)
     agg.defer = true; agg.spool = opt("--spool", auth::home_dir() + "/.synczero/aggregator-spool"); agg.alpha = (float)optd("--stale-alpha", 0.1); agg.ckpt_s = optd("--checkpoint", 300); agg.merge_gap_s = optd("--merge-gap", 3600);
-    { time_t t0 = time(nullptr); struct tm lt; os::local_time(t0, &lt); agg.tz_offset_min = (int)(lt.tm_gmtoff / 60); }   // (this computer's own time zone, unless the owner says where the region is)
+    { const time_t t0 = time(nullptr); struct tm lt, gt; os::local_time(t0, &lt); gt = lt;
+#ifdef _WIN32
+      gmtime_s(&gt, &t0);
+#else
+      gmtime_r(&t0, &gt);
+#endif
+      gt.tm_isdst = lt.tm_isdst; agg.tz_offset_min = (int)std::lround(difftime(mktime(&lt), mktime(&gt)) / 60.0); }   // (this computer's own time zone, unless the owner says where the region is)
     if (opt("--tz-offset", "") != "") agg.tz_offset_min = (int)(optd("--tz-offset", 0) * 60);
     if (opt("--location", "") != "") { const std::string loc = opt("--location", ""); const size_t c1 = loc.find(','); if (c1 != std::string::npos) agg.tz_offset_min = (int)std::lround(atof(loc.c_str() + c1 + 1) / 15.0) * 60; }   // (solar time: 15 degrees of longitude are one hour)
     const std::string mw = opt("--merge-window", "01:00-05:00"); int h1 = 1, m1 = 0, h2 = 5, m2 = 0; if (sscanf(mw.c_str(), "%d:%d-%d:%d", &h1, &m1, &h2, &m2) != 4) { fprintf(stderr, "--merge-window HH:MM-HH:MM (local time)\n"); return 2; }
@@ -1458,7 +1464,7 @@ int main(int argc, char** argv) {
       if (what == "forgive" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/forgive", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }   // the owner trusts a node again that an audit had distrusted
       if (what == "unbind" && k + 1 < A.size()) { printf("%s\n", auth::admin_call(addr, "/admin/unbind", "{\"node\":\"" + A[k + 1] + "\"}").c_str()); return 0; }
       if (what == "grow") {   // synczero ctl [HOST:HTTP] grow --add-layers N --ff NEW [--seed S]: grow the running swarm (same answers, more capacity)
-        const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"widen\":" + std::to_string((int)optd("--widen", 0)) + ",\"experts\":" + std::to_string((int)optd("--experts", 0)) + ",\"topk\":" + std::to_string((int)optd("--topk", 2)) + ",\"egroup\":" + std::to_string((int)optd("--expert-group", 0)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
+        const std::string body = "{\"add_layers\":" + std::to_string((int)optd("--add-layers", 0)) + ",\"ff\":" + std::to_string((int)optd("--ff", 0)) + ",\"widen\":" + std::to_string((int)optd("--widen", 0)) + ",\"experts\":" + std::to_string((int)optd("--experts", 0)) + ",\"topk\":" + std::to_string((int)optd("--topk", 2)) + ",\"egroup\":" + std::to_string((int)optd("--expert-group", 0)) + ",\"split\":" + std::to_string((int)optd("--split-expert", -1)) + ",\"seed\":" + std::to_string((long long)optd("--seed", 1)) + "}";
         Json r = Json::parse(auth::admin_call(addr, "/admin/grow", body)); puts(r.get("message").s.c_str()); return r.get("ok").b ? 0 : 1;
       }
       if (what == "watch") {   // live view: refresh every second (Ctrl-C to quit)
