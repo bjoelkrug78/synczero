@@ -427,6 +427,7 @@ static std::string dur(double s) { char b[32]; if (s < 90) snprintf(b, 32, "%.0f
 
 
 // Export the cluster's current weights into a local model directory (the inverse of push). Refuses if the shards are not all at one version.
+static long g_pulled_version = -1;   // (the version the last cmd_pull read)
 static int cmd_pull(const std::string& local_dir, const std::string& master_http) {
   Json st = Json::parse(http_call(master_http, "GET", "/status")); const Json& cj = st.get("config");
   if (cj.is_null()) throw std::runtime_error("master did not report a model config");
@@ -451,7 +452,7 @@ static int cmd_pull(const std::string& local_dir, const std::string& master_http
     for (auto& sp : shard_specs(c, shard)) memcpy(m.W(sp.name), ws.data(sp.name), spec_numel(sp) * sizeof(float));
   }
   for (auto& n : cl.nodes) n->ws.flush();
-  printf("pulled version %ld (%zu parameters) into %s\n", v0, count_params(c), local_dir.c_str()); return 0;
+  g_pulled_version = v0; printf("pulled version %ld (%zu parameters) into %s\n", v0, count_params(c), local_dir.c_str()); return 0;
 }
 
 // The model while no node runs: "hibernating" (docs/DESIGN.md, "A living model that hibernates"). Everything a node stores stays on its disk - the shards, the optimizer state, the swarm's own state - so
@@ -867,6 +868,28 @@ static int cmd_island() {
   sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; }); o.stop = &g_islands_stop; o.say = [](const std::string& m) { printf("[island] %s\n", m.c_str()); fflush(stdout); };
   const int n = islands::run_island(o); printf("[island] %d rounds done\n", n < 0 ? 0 : n); return n < 0 ? 1 : 0;
 }
+// synczero int8 gate [--master HOST:PORT] [--owner-key FILE] [--windows 120] [--max-gap 0.01] [--data FILE] [--enable]: the int8 quality gate (docs/DAYNIGHT.md). Pulls the swarm's float32 model (its last snapshot), measures how well it
+// predicts text in float32 and then through its int8 copy (what the nodes serve), and tells the leader whether this version's int8 copy may be served: it may if its bits per byte are at most --max-gap (relative, default 1%) worse.
+// With --enable the gate is switched on afterwards: from then on only approved int8 copies are served (the last approved one, or float32, answers until the next is).
+static int cmd_int8_gate() {
+  const std::string http = resolve_http(opt("--master", "")), dir = opt("--dir", auth::home_dir() + "/.synczero/int8gate"); const int nwin = std::max(10, (int)optd("--windows", 120)); const double max_gap = optd("--max-gap", 0.01);
+  try {
+    std::filesystem::remove_all(dir); if (cmd_pull(dir, http) != 0) return 1; const long version = g_pulled_version;
+    Cluster cl; cl.open(dir); auto tk = load_tokenizer(tokenizer_file(dir)); Model m(cl.cfg, cl.resolver());
+    std::string data = opt("--data", "") != "" ? load_corpus(opt("--data", "")) : swarm_text_slice(http, 1u << 20); const int T = cl.cfg.ctx; const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;
+    if (data.size() < 2 * span) { fprintf(stderr, "int8 gate: not enough text to measure with (%zu bytes): the swarm needs a corpus (synczero data add FILE) or --data FILE\n", data.size()); return 1; }
+    std::vector<int> s(T + 1); const size_t room = data.size() - span - 1;
+    auto bpb = [&]() { double nats = 0, bytes = 0; for (int i = 0; i < nwin; i++) { const size_t st = nwin > 1 ? room * i / (nwin - 1) : 0;
+        if (tk) { const size_t cov = bpe::window_tokens(*tk, std::string_view(data).substr(st ? st - 1 : 0, span), st > 0, (size_t)T + 1, s); bytes += (double)(cov - tk->bytes_of[s[0]].size()); } else { for (int k = 0; k <= T; k++) s[k] = (unsigned char)data[st + k]; bytes += T; }
+        nats += m.fwd_bwd(s.data(), T, 0.f) * T; }
+      return nats / bytes / std::log(2.0); };
+    const double f = bpb(); m.enable_int8(); const double q = bpb(); const double gap = f > 0 ? (q - f) / f : 0; const bool ok = gap <= max_gap;
+    printf("int8 gate, version %ld: float32 %.4f bits per byte, int8 %.4f (%+.2f%%; limit %+.2f%%): %s\n", version, f, q, 100 * gap, 100 * max_gap, ok ? "APPROVED" : "REJECTED");
+    char b[300]; snprintf(b, sizeof b, "{\"version\":%ld,\"ok\":%s,\"f32_bpb\":%.6f,\"int8_bpb\":%.6f,\"gap\":%.6f}", version, ok ? "true" : "false", f, q, gap);
+    auth::admin_call(http, "/admin/int8gate", b); if (has_flag("--enable")) auth::admin_call(http, "/admin/int8gate", "{\"mode\":\"on\"}");
+    std::filesystem::remove_all(dir); return 0;
+  } catch (std::exception& e) { fprintf(stderr, "int8 gate: %s\n", e.what()); return 1; }
+}
 static int cmd_probe() {
   const std::string file = A.size() > 1 && A[1].rfind("--", 0) != 0 ? A[1] : ""; if (file.empty()) { fprintf(stderr, "usage: synczero probe FILE.jsonl [--node HOST:PORT] [--log FILE] [--quiet]\n"); return 2; }
   std::ifstream in(file); if (!in) { fprintf(stderr, "cannot read %s\n", file.c_str()); return 1; } const std::string addr = resolve_api(); const bool quiet = has_flag("--quiet");
@@ -1260,7 +1283,7 @@ int main(int argc, char** argv) {
           mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jaddr + " (a relay: it needs no open port)").c_str());
           if (!has_flag("--direct")) { wo.relay = jaddr; wo.relay_key = seedkey; wo.eligible = false; }
         } }
-      wo.helper_port = (int)optd("--helper-port", 7300); wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
+      wo.helper_port = (int)optd("--helper-port", 7300); wo.int8_gate_every_h = optd("--int8-gate-every", 24); wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
       wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there
@@ -1317,6 +1340,7 @@ int main(int argc, char** argv) {
     if (A[0] == "push") return cmd_push(A.size() > 1 ? A[1] : "", resolve_http(opt("--master", "")));
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "tokenizer") return cmd_tokenizer();
+    if (A[0] == "int8" && A.size() > 1 && A[1] == "gate") return cmd_int8_gate();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "replay") return cmd_islands_replay();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "aggregate") return cmd_islands_aggregate();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "serve") return cmd_islands_serve();   // training over slow links (experimental)
@@ -1380,6 +1404,9 @@ int main(int argc, char** argv) {
         return 0;
       }
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
+      if (what == "int8gate") {   // synczero ctl [HOST:HTTP] int8gate [on | off]: serve an int8 copy only after it was measured against its float32 original (the seed does that daily)
+        if (k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/int8gate", std::string("{\"mode\":\"") + A[k + 1] + "\"}").c_str()); return 0; }
+        const Json g = Json::parse(http_call(addr, "GET", "/status")).get("serving").get("int8_gate"); printf("int8 gate: %s; last measured version %ld: float32 %.4f, int8 %.4f bits per byte (%+.2f%%): %s\n", g.get("on").b ? "ON" : "off", (long)g.get("version").num(), g.get("f32_bpb").num(), g.get("int8_bpb").num(), 100 * g.get("gap").num(), g.get("version").num() < 0 ? "never measured" : g.get("ok").b ? "approved" : "rejected"); return 0; }
       if (what == "cool" && k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/cool", std::string("{\"on\":") + (A[k + 1] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // automatic corpus cooling (on by default)
       if (what == "experts") {   // synczero ctl [HOST:HTTP] experts: how evenly the router uses the experts (token slots per expert and block, since the nodes started)
         Json r = Json::parse(auth::admin_call(addr, "/admin/experts", "{}")); const int E = (int)r.get("experts").num(); if (E < 2) { puts("this swarm's model has no experts (grow it with: ctl grow --experts N)"); return 0; }
