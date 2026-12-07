@@ -21,7 +21,7 @@
 namespace swarm::islands {
 
 struct WebDoorOpts {
-  std::string dir = "web", text, code; size_t max_body = 128u << 20, text_bytes = 2u << 20; int max_conn_per_ip = 4; double min_push_gap_s = 2.0; int outlier_x = 5;
+  std::string dir = "web", text, code; size_t max_body = 128u << 20, text_bytes = 2u << 20; int max_conn_per_ip = 24; double min_push_gap_s = 2.0; int outlier_x = 5;
   std::function<void(const std::string&)> log = [](const std::string&) {};
 };
 
