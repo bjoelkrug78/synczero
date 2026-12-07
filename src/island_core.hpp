@@ -117,6 +117,7 @@ class IslandCore {
   std::string delta(bool q8) const { return encode_delta(c, [this](const std::string& n) { return (const float*)base_.at(n).data(); }, [this](const std::string& n) { return (const float*)store_.at(n).data(); }, q8, part_); }
   // The work unit: which part to train (the others stay at the shared weights) and the unit number (other batches for every unit).
   void set_work(const std::string& part, long unit) { part_ = part.empty() ? "all" : part; unit_ = unit; seed_ = seed0_; for (char ch : std::to_string(unit)) { seed_ ^= (unsigned char)ch; seed_ *= 1099511628211ull; } seed_ %= 1000000007ull; frozen_.clear(); if (part_ != "all") for (auto& kv : store_) if (!part_has(part_, kv.first)) frozen_.push_back(kv.first); }
+  bool set_text(const std::string& text) { if (text.size() < (size_t)c.ctx * 4 + 64) return false; data = text; ntr = data.size() * 9 / 10; return true; }   // other text for the next rounds (the weights and Adam stay)
   const std::string& part() const { return part_; }
   const Tensors& current() const { return store_; }
   const Tensors& shared() const { return base_; }

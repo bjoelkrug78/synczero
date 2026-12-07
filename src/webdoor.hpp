@@ -22,7 +22,7 @@ namespace swarm::islands {
 
 struct WebDoorOpts {
   std::string dir = "web", text, code; size_t max_body = 128u << 20, text_bytes = 2u << 20; int max_conn_per_ip = 24; double min_push_gap_s = 2.0; int outlier_x = 5; double active_s = 90;   // a helper counts as present for active_s seconds after its last hello, pull or push
-  std::function<std::string()> text_fn;   // where the training text comes from when `text` is empty (called at most every 10 minutes)
+  std::function<std::string(const std::string& part)> text_fn;   // where the training text comes from when `text` is empty: for a part ("all", "e3": the chunks that go to expert 3), cached 10 minutes
   std::function<std::string()> nodes_fn;   // the swarm's nodes that say where they are, as a JSON array [{"lat":..,"lon":..,"place":..}] (rounded places only; no addresses)
   std::function<bool()> trainer_running;   // is the outer-step trainer running (shown in /h/stats; the node that supervises this process reads it)
   std::function<void(const std::string&)> log = [](const std::string&) {};
@@ -43,7 +43,7 @@ template <class H> class WebDoor {
     }
   }
  private:
-  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_, seen_; std::string text_cache_, nodes_cache_ = "[]"; double text_at_ = -1e9, nodes_at_ = -1e9; std::vector<double> norms_; std::deque<float> loss_;   // loss_: what the helpers say their training loss was, in the order their updates were accepted (display only)
+  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_, seen_; std::map<std::string, std::pair<std::string, double>> text_cache_; std::string nodes_cache_ = "[]"; double nodes_at_ = -1e9; std::vector<double> norms_; std::deque<float> loss_;   // loss_: what the helpers say their training loss was, in the order their updates were accepted (display only)
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static std::string file(const std::string& p) { std::ifstream f(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); }
   static bool reply(int fd, int code, const std::string& body, const std::string& type = "text/plain; charset=utf-8", const std::string& extra = "") {
@@ -72,7 +72,9 @@ template <class H> class WebDoor {
     if (path == "/h/hello" || path == "/h/pull" || path == "/h/push") { std::lock_guard<std::mutex> lk(mu_); seen_[peer] = now_s(); if (seen_.size() > 5000) seen_.clear(); }
     if (path == "/h/hello") { const std::string r = h_.handle("ISLAND HELLO web-" + peer, "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
     if (path == "/h/pull") { const std::string r = h_.handle("ISLAND PULL", "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
-    if (path == "/h/text") { std::string t = o_.text; if (t.empty() && o_.text_fn) { std::lock_guard<std::mutex> lk(mu_); if (text_cache_.empty() || now_s() - text_at_ > 600) { std::string g; try { g = o_.text_fn(); } catch (std::exception&) {} if (!g.empty()) { text_cache_ = g; text_at_ = now_s(); } } t = text_cache_; } if (t.empty()) return void(reply(fd, 404, "this coordinator has no training text for visitors (--web-data)")); size_t n = std::min(t.size(), o_.text_bytes), off = t.size() > n ? (size_t)(now_s() * 1000) % (t.size() - n + 1) : 0; return void(reply(fd, 200, t.substr(off, n))); }
+    if (path == "/h/text") { std::string t = o_.text; const size_t pp = query.find("part="); std::string part = pp == std::string::npos ? "all" : query.substr(pp + 5, query.find('&', pp) == std::string::npos ? std::string::npos : query.find('&', pp) - pp - 5); if (!valid_part(h_.config(), part)) part = "all";
+      if (t.empty() && o_.text_fn) { std::lock_guard<std::mutex> lk(mu_); auto& e = text_cache_[part]; if (e.first.empty() || now_s() - e.second > 600) { std::string g; try { g = o_.text_fn(part); } catch (std::exception&) {} if (!g.empty()) e = {g, now_s()}; } t = e.first; if (text_cache_.size() > 64) text_cache_.clear(); }
+      if (t.empty()) return void(reply(fd, 404, "this coordinator has no training text for visitors (--web-data)")); size_t n = std::min(t.size(), o_.text_bytes), off = t.size() > n ? (size_t)(now_s() * 1000) % (t.size() - n + 1) : 0; return void(reply(fd, 200, t.substr(off, n))); }
     if (path == "/h/push" && method == "POST") {
       { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); auto it = last_push_.find(peer); if (it != last_push_.end() && t - it->second < o_.min_push_gap_s) return void(reply(fd, 429, "ERR too fast: wait a moment")); last_push_[peer] = t; if (last_push_.size() > 5000) last_push_.clear(); }
       const std::string base = header("x-base"), fmt = header("x-fmt"), tok = header("x-tokens"); std::string part = header("x-part"); if (part.empty()) part = "all"; if (!valid_part(h_.config(), part)) return void(reply(fd, 200, "ERR unknown part")); if (fmt != "q8" && fmt != "f32") return void(reply(fd, 200, "ERR format: q8 or f32"));

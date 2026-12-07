@@ -34,6 +34,9 @@ HC_EXPORT(hc_set_weights) int hc_set_weights(int len) {
 HC_EXPORT(hc_set_work) int hc_set_work(int part_len, int unit) {   // the buffer holds the part's name ("all", "base", "e3"): which part of the model this island trains, and the work unit number
   try { if (!g_core) { g_err = "not initialised"; return -1; } if ((size_t)part_len != g_in.size()) { g_err = "hc_set_work: wrong length"; return -1; } g_core->set_work(g_in, unit); return 0; } catch (std::exception& e) { g_err = std::string("hc_set_work: ") + e.what(); return -1; }
 }
+HC_EXPORT(hc_set_text) int hc_set_text(int len) {   // the buffer holds other training text (a part's chunks): used from the next round on
+  try { if (!g_core) { g_err = "not initialised"; return -1; } if ((size_t)len != g_in.size()) { g_err = "hc_set_text: wrong length"; return -1; } if (!g_core->set_text(g_in)) { g_err = "too little text"; return -1; } return 0; } catch (std::exception& e) { g_err = std::string("hc_set_text: ") + e.what(); return -1; }
+}
 HC_EXPORT(hc_train) float hc_train(int steps, int batch, float lr) {
   try { if (!g_core) { g_err = "not initialised"; return NAN; } return g_core->train(steps, batch, lr); } catch (std::exception& e) { g_err = std::string("hc_train: ") + e.what(); return NAN; }
 }

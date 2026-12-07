@@ -55,5 +55,13 @@ int main(int argc, char** argv) {
     const std::string d = core.delta(false); const Resp a = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); const Resp b = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); (void)a; CHECK(b.code == 429);
     st2 = true; s2.join(); sock::close(l2); }
   { const Resp r = http(port, "POST", "/h/push?code=sesame", core.delta(true), "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n"); CHECK(r.body.rfind("ERR format: float32 only", 0) == 0); }   // int8 updates are refused: int8 is for inference only
+  // the text a visitor trains on depends on the part it was given: the door asks text_fn for the part (cached), an unknown part gets "all"
+  { Config m = c; m.experts = 4; m.topk = 2; std::map<std::string, std::vector<float>> w2; for (auto& sp : model_specs(m)) w2[sp.name].assign(spec_numel(sp), 0.f);
+    islands::Coordinator co2(m, [&](const std::string& n) { return w2.at(n).data(); }, 2, 1.0f, 0.0f, 0.5f); co2.allow_web = true; islands::WebDoorOpts o2; o2.dir = "/tmp/webdoor_test"; int calls = 0; std::string last;
+    o2.text_fn = [&](const std::string& part) { calls++; last = part; return "text for " + part + std::string(200, 'x'); };
+    const int l3 = net::listen_on("127.0.0.1", 0); const int p3 = net::bound_port(l3); std::atomic<bool> st3{false}; islands::WebDoor<islands::Coordinator> d3(co2, o2); std::thread s3([&] { d3.run(l3, st3); });
+    CHECK(http(p3, "GET", "/h/text?part=e2").body.rfind("text for e2", 0) == 0 && last == "e2"); CHECK(http(p3, "GET", "/h/text?part=e2").body.rfind("text for e2", 0) == 0 && calls == 1);   // (cached)
+    CHECK(http(p3, "GET", "/h/text?part=e9").body.rfind("text for all", 0) == 0); CHECK(http(p3, "GET", "/h/text").body.rfind("text for all", 0) == 0);
+    st3 = true; s3.join(); sock::close(l3); }
   stop = true; srv.join(); sock::close(ls); printf("%d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }

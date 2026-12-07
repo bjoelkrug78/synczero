@@ -216,21 +216,21 @@ class HolderFront : public OuterFeed {
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 struct IslandOpts {
-  std::string host = "127.0.0.1", id = "island", data, coordinator_key; double round_seconds = 0; /* > 0: a round is a time budget, not a number of steps */ int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = false;   /* never on its own: updates are float32 (int8 is for inference only) */
+  std::string host = "127.0.0.1", id = "island", data, coordinator_key; std::function<std::string(const std::string&)> text_fn; /* other text for the part this round trains (the chunks that go to that expert) */ double round_seconds = 0; /* > 0: a round is a time budget, not a number of steps */ int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = false;   /* never on its own: updates are float32 (int8 is for inference only) */
   std::function<void(const std::string&)> say = [](const std::string&) {}; const std::atomic<bool>* stop = nullptr;
 };
 // Trains until `rounds` are done (or stop). Returns the number of rounds pushed, -1 on a failure to reach the coordinator.
 inline int run_island(const IslandOpts& o) {
   auto call = [&](const std::string& line, const std::string* pl) { return net::rpc(o.host, o.port, line, pl, 3000, o.io_ms, o.coordinator_key); };
   net::Reply h = call("ISLAND HELLO " + o.id, nullptr); if (!h.ok || h.line.rfind("OK", 0) != 0) { o.say("cannot join the coordinator: " + (h.line.empty() ? std::string("no answer") : h.line)); return -1; }
-  const std::string text = load_corpus(o.data); IslandCore core; std::string err;
+  const std::string text = o.text_fn && o.data.empty() ? o.text_fn("all") : load_corpus(o.data); IslandCore core; std::string err; std::string text_part = "all";
   { std::istringstream is(h.line.substr(2)); std::string shape, w; for (int i = 0; i < 6 && (is >> w); i++) shape += (i ? " " : "") + w;   // "vocab d layers heads ctx ff", then the version
     if (!core.init(shape, h.payload, text, o.id, err)) { o.say(err == "too little text to train on" ? "--data has too little text" : err); return -1; } }
   const Config& c = core.c; int done = 0;
   for (; (o.rounds <= 0 || done < o.rounds) && !(o.stop && o.stop->load()); done++) {
     net::Reply p = call("ISLAND PULL", nullptr); if (!p.ok || p.line.rfind("OK", 0) != 0) { o.say("pull failed: " + p.line); return done; }
     const long ver = atol(p.line.c_str() + 3); std::string part = "all"; long unit = 0; { std::istringstream ps(p.line.substr(3)); long vv; ps >> vv >> part >> unit; if (part.empty()) part = "all"; }   // (the reply says which part of the model to train and which work unit this is)
-    if (!core.set_weights(p.payload)) { o.say("the weights have the wrong size"); return done; } core.set_work(part, unit);
+    if (!core.set_weights(p.payload)) { o.say("the weights have the wrong size"); return done; } core.set_work(part, unit); if (o.text_fn && part != text_part) { const std::string t2 = o.text_fn(part); if (!t2.empty() && core.set_text(t2)) { text_part = part; o.say("training text for part " + part + ": " + std::to_string(t2.size() / 1024) + " KB of the chunks that go to it"); } }
     int done_steps = o.local_steps; const float loss = o.round_seconds > 0 ? core.train_for(o.round_seconds, o.batch, o.lr, done_steps) : core.train(o.local_steps, o.batch, o.lr);
     if (o.delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(o.delay_ms));   // (a slow island, or a slow link)
     const std::string d = core.delta(o.q8);

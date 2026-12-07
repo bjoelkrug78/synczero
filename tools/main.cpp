@@ -718,6 +718,7 @@ static std::atomic<bool> g_islands_stop{false};
 // (a copy of it goes to --out); the same settings give the same weights as the run, bit for bit.
 // synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE [--web-code C] [--web-dir D]] [--window 5] [--allow KEY,..|--allow-any] [--coordinator-key KEY] [--key FILE]: a node of the tree
 // between helpers and the swarm (src/aggregator.hpp): it takes the helpers' float32 updates, combines the ones that arrive within a window into one and pushes that upstream (to a coordinator or to another aggregator).
+static std::string swarm_text_slice(const std::string& http, size_t want, const std::string& part = "all");
 static int cmd_islands_aggregate() {
   const std::string up = opt("--upstream", ""); const size_t cp = up.rfind(':'); if (up.empty() || cp == std::string::npos) { fprintf(stderr, "usage: synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE] [--window 5] [--allow KEY,...|--allow-any]\n"); return 2; }
   const std::string uh = up.substr(0, cp), ukey = opt("--coordinator-key", ""); const int uport = atoi(up.c_str() + cp + 1);
@@ -743,7 +744,7 @@ static int cmd_islands_aggregate() {
   std::unique_ptr<islands::WebDoor<islands::Aggregator>> door; std::thread web; int wls = -1;
   if (opt("--web-port", "") != "") {
     islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
-    wo.code = opt("--web-code", ""); wo.log = agg.log; if (opt("--web-data", "") != "") wo.text = load_corpus(opt("--web-data", ""));
+    wo.code = opt("--web-code", ""); wo.log = agg.log; if (opt("--web-data", "") != "") wo.text = load_corpus(opt("--web-data", "")); else if (opt("--swarm", "") != "") { const std::string sw = resolve_http(opt("--swarm", "")); wo.text_fn = [sw](const std::string& part) { return swarm_text_slice(sw, 2u << 20, part); }; }
     agg.allow_web = true; agg.expect = [&door] { return door ? door->active_helpers() : 1; }; door = std::make_unique<islands::WebDoor<islands::Aggregator>>(agg, wo); wls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7310));
     if (wls < 0) { perror("aggregator: web port"); return 1; } printf("[aggregator] the browser helper page is on port %d\n", net::bound_port(wls)); fflush(stdout); web = std::thread([&] { door->run(wls, g_islands_stop); });
   }
@@ -792,10 +793,14 @@ static int cmd_islands_serve() {
 // synczero islands serve --at-holders ...: the same coordinator protocol, but the outer step is applied WHERE THE SHARDS LIVE (src/dtrain.hpp, outer mode): this process keeps no model and no momentum; it queues the arrivals,
 // serves pulls from the model the swarm serves (its last snapshot, every --publish-every arrivals) and runs the swarm's trainer in outer mode. Same options as without --at-holders; the model stays in service throughout.
 // A slice of the swarm's own corpus for the browser helpers to train on: random places in random chunks, about `want` bytes (the chunks come from the nodes that hold them).
-static std::string swarm_text_slice(const std::string& http, size_t want) {
+static std::string swarm_text_slice(const std::string& http, size_t want, const std::string& part) {
   Json j = Json::parse(http_call(http, "GET", "/data/manifest")); std::vector<data::Shard> v;
   for (auto& e : j.get("shards").a) { if (e.a.size() < 3) continue; data::Shard d; d.name = e.a[0].s; d.size = (size_t)e.a[1].num(); d.hash = e.a[2].s; if (data::valid_name(d.name) && d.size) v.push_back(d); }
   if (v.empty()) return "";
+  if (part.size() > 1 && part[0] == 'e') {   // an expert: the chunks the profile says go to it (synczero experts profile --post); without a map, or without chunks for it, any chunk
+    try { const Json em = Json::parse(http_call(http, "GET", "/data/expertmap")); const int want_e = atoi(part.c_str() + 1); std::vector<data::Shard> mine;
+      for (auto& d : v) { const Json& c = em.get("chunks").get(d.name); if (c.a.size() >= 1 && (int)c.a[0].num() == want_e) mine.push_back(d); } if (!mine.empty()) v = mine; } catch (std::exception&) {}
+  }
   std::mt19937_64 g((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count()); std::string out; std::set<std::string> tried;
   for (int guard = 0; out.size() < want && guard < 64; guard++) {
     const data::Shard& sh = v[g() % v.size()]; if (!tried.insert(sh.name).second && tried.size() < v.size()) continue;
@@ -830,7 +835,7 @@ static int cmd_islands_serve_holders() {
   std::atomic<bool> trainer_up{false}; std::thread web_thread; int web_ls = -1; std::unique_ptr<islands::WebDoor<islands::HolderFront>> door;
   if (opt("--web-port", "") != "") {
     islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
-    wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd); else wo.text_fn = [http] { return swarm_text_slice(http, 2u << 20); };
+    wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd); else wo.text_fn = [http](const std::string& part) { return swarm_text_slice(http, 2u << 20, part); };
     wo.trainer_running = [&] { return trainer_up.load(); };
     wo.nodes_fn = [http] { Json st = Json::parse(http_call(http, "GET", "/status")); std::string o = "["; for (auto& n : st.get("nodes").a) { if (n.get("lat").is_null() || n.get("lon").is_null() || (n.get("lat").num() == 0 && n.get("lon").num() == 0 && n.get("place").s.empty())) continue; char b[64]; snprintf(b, sizeof b, "%s{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"", o.size() > 1 ? "," : "", n.get("lat").num(), n.get("lon").num()); std::string pl = n.get("place").s; for (auto& c : pl) if (c == '"' || c == '\\' || (unsigned char)c < 32) c = ' '; o += b + pl + "\"}"; } return o + "]"; };
     front.expect = [&door] { return door ? door->active_helpers() : 1; };
@@ -862,7 +867,7 @@ static int cmd_islands_serve_holders() {
 // synczero island --coordinator HOST:PORT --data FILE_OR_DIR [--id NAME] [--local-steps 25] [--rounds 0] [--batch 4] [--lr 3e-3] [--f32] [--coordinator-key KEY] [--key FILE] [--delay-ms N]
 static int cmd_island() {
   islands::IslandOpts o; const std::string co = opt("--coordinator", "127.0.0.1:7200"); const size_t cp = co.rfind(':'); if (cp == std::string::npos) { fprintf(stderr, "--coordinator HOST:PORT\n"); return 2; }
-  o.host = co.substr(0, cp); o.port = atoi(co.c_str() + cp + 1); o.data = opt("--data", ""); if (o.data.empty()) { fprintf(stderr, "synczero island needs --data FILE_OR_DIR: the text this island trains on\n"); return 2; }
+  o.host = co.substr(0, cp); o.port = atoi(co.c_str() + cp + 1); o.data = opt("--data", ""); if (opt("--swarm-data", "") != "") { const std::string sw = resolve_http(opt("--swarm-data", "")); o.text_fn = [sw](const std::string& part) { return swarm_text_slice(sw, 2u << 20, part); }; } if (o.data.empty() && !o.text_fn) { fprintf(stderr, "synczero island needs --data FILE_OR_DIR: the text this island trains on\n"); return 2; }
   o.id = opt("--id", "island-" + net::random_id().substr(0, 6)); o.local_steps = (int)optd("--local-steps", 25); o.rounds = (int)optd("--rounds", 0); o.batch = (int)optd("--batch", 4); o.lr = (float)optd("--lr", 3e-3); o.delay_ms = (int)optd("--delay-ms", 0); o.round_seconds = optd("--round-seconds", 0); o.q8 = false;   /* (training is float32 everywhere: --f32 is accepted and means what is always done) */ o.coordinator_key = opt("--coordinator-key", "");
   const std::string kf = opt("--key", os::home_dir() + "/.synczero/island.key"); crypto::KeyPair k; if (!auth::load_key(kf, k)) { std::filesystem::create_directories(std::filesystem::path(kf).parent_path()); k = crypto::KeyPair::generate(); auth::save_key(kf, k); }
   net::set_identity(k); printf("island %s: key %s (the owner of the coordinator allows it with --allow %s)\n", o.id.c_str(), k.pk_hex().c_str(), k.pk_hex().c_str()); fflush(stdout);
