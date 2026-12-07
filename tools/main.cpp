@@ -965,6 +965,35 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   return a;
 }
 
+// synczero join [synczero://HOST:PORT/KEY | HOST:PORT] [--threads N] [--ram SIZE] [--disk SIZE] [--dir DIR]: add THIS computer to a swarm without questions. What it may use comes from the computer: half of its CPU threads, half
+// of its memory, a quarter of the free disk (at most 200 GB) - it never uses more, and a flag overrides any of them. Without an address it looks for the swarm on this network (the beacon); an address on a private network is a
+// leader to join directly, any other address (or a link) is a node on the internet to join through. The settings are saved: next time `synczero` alone starts this node.
+static std::vector<std::string> quick_join(const std::string& target) {
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); const std::string home = auth::home_dir(); std::error_code ec; std::filesystem::create_directories(home + "/.synczero", ec);
+  const auto spc = std::filesystem::space(home + "/.synczero", ec); const size_t freeb = ec ? 0 : (size_t)spc.available;
+  auto mb = [](size_t b) { return std::to_string(std::max<size_t>(1, b / 1000000)) + "M"; };
+  const std::string dir = opt("--dir", home + "/.synczero/worker"); const int thr = std::max(1, (int)optd("--threads", (double)std::max(1u, hw / 2)));
+  const std::string ramS = opt("--ram", mb(ram ? std::max<size_t>(512000000ull, ram / 2) : 1000000000ull)), diskS = opt("--disk", mb(freeb ? std::min<size_t>(200000000000ull, std::max<size_t>(1000000000ull, freeb / 4)) : 8000000000ull));
+  if (parse_size(ramS) == 0 || parse_size(diskS) == 0) { fprintf(stderr, "--ram and --disk are sizes like 4G, 500M or 2T\n"); return {}; }
+  std::vector<std::string> a = {"node", "--dir", dir, "--disk", diskS, "--ram", ramS, "--threads", std::to_string(thr)};
+  if (parse_size(diskS) > 8000000000ull || parse_size(ramS) > 1000000000ull) a.push_back("--force-quota");
+  std::string where;
+  if (target.empty()) {
+    printf("Looking for a swarm on this network (a few seconds)...\n"); fflush(stdout);
+    const auto found = beacon::discover(4.0, false);
+    if (found.size() > 1) { fprintf(stderr, "More than one swarm announces itself on this network: there must be only one. Give the address of the one to join: synczero join HOST:PORT\n"); return {}; }
+    if (found.empty()) { fprintf(stderr, "No swarm announces itself on this network. Give its address or link: synczero join HOST:PORT   or   synczero join synczero://HOST:PORT/KEY\n"); return {}; }
+    where = found[0].ctl_host + ":" + std::to_string(found[0].ctl_port); a.push_back("--master"); a.push_back(where);
+  } else if (target.rfind("synczero://", 0) == 0) { where = target; a.push_back("--join"); a.push_back(target); }
+  else { const size_t c = target.rfind(':'); if (c == std::string::npos) { fprintf(stderr, "an address is HOST:PORT (or a synczero:// link)\n"); return {}; } where = target; const std::string host = target.substr(0, c); const int port = atoi(target.c_str() + c + 1);
+    if (!net::private_address(host)) { a.push_back("--join"); a.push_back(target); }   // a node on the internet: take part through it
+    else { const net::Reply r = net::rpc(host, port, "WHO", nullptr, 2000, 3000);   // on a network we reach directly: a NODE's port answers WHO (then ask it who leads), anything else is taken for the leader's control port
+      if (r.ok) { a.push_back("--join"); a.push_back(target); a.push_back("--direct"); } else { a.push_back("--master"); a.push_back(target); } } }
+  printf("\nAdding this computer to the swarm at %s.\nIt may use %d of %u CPU threads, %s of memory and %s of disk (it never uses more; change it with --threads, --ram, --disk).\nRunning exactly this line - and saved, so that `synczero` alone starts this node next time:\n\n    %s\n\n", where.c_str(), thr, hw, ramS.c_str(), diskS.c_str(), line_of(a).c_str());
+  if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str());
+  return a;
+}
+
 // A build that does not pass the arithmetic self-test (src/numerics.hpp) would make a swarm's results differ in the last bits: it does not take part.
 static bool require_verified_numerics() {
   if (numerics_verified()) return true;
@@ -978,6 +1007,10 @@ int main(int argc, char** argv) {
   update::remember_args(argc, argv);   // (a node that updates itself starts the same command again)
   fm::set_default_fp_state();   // round to nearest, no flush-to-zero: what the arithmetic of the swarm assumes (src/fmath.hpp)
   for (int i = 1; i < argc; i++) A.push_back(argv[i]);
+  if (!A.empty() && A[0] == "join") {   // synczero join [ADDRESS]: this computer becomes a node of the swarm, no questions
+    std::string t; for (size_t i = 1; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { if (A[i] == "--threads" || A[i] == "--ram" || A[i] == "--disk" || A[i] == "--dir") i++; } else if (t.empty()) t = A[i]; }
+    A = quick_join(t); if (A.empty()) return 1;
+  }
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
     const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
     if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: synczero setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }

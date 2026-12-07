@@ -1271,7 +1271,7 @@ class Master {
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
-          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget).set("dashboard", n.api_port > 0 ? n.host + ":" + std::to_string(n.api_port) : std::string()));
+          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("bench", n.bench).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget).set("dashboard", n.api_port > 0 ? n.host + ":" + std::to_string(n.api_port) : std::string()));
     }
     for (auto& shard : shard_names(cfg)) {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);

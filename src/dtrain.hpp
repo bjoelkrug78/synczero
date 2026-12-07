@@ -134,8 +134,8 @@ class DistTrainer {
               last_grow_ = step;   // it did not work: do not try again at once
             } else if (!why.empty() && now() - last_grow_note_ > 300) { last_grow_note_ = now(); printf("not growing: %s\n", why.c_str()); fflush(stdout); }
           }
-          if (standing && ram_ && last_snap_ == step && !g_stop.load() && o_.repair_every_s > 0 && now() - last_repair_ >= o_.repair_every_s) {   // just published: the leader repairs only while nobody holds the model, so give it a window if it has something to do
-            int pending = 0; try { pending = (int)status().get("life").get("repairs_pending").num(); } catch (std::exception&) {}
+          if (standing && ram_ && !g_stop.load() && o_.repair_every_s > 0 && now() - last_repair_ >= o_.repair_every_s && (last_snap_ == step || now() - last_repair_check_ >= 30)) {   // (v0.8.1: not only just after a snapshot - on a slow computer the next one is hours away and a node that joined would wait for them; the window publishes the model itself) just published: the leader repairs only while nobody holds the model, so give it a window if it has something to do
+            last_repair_check_ = now(); int pending = 0; try { pending = (int)status().get("life").get("repairs_pending").num(); } catch (std::exception&) {}
             if (pending > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(2500)); try { pending = (int)status().get("life").get("repairs_pending").num(); } catch (std::exception&) { pending = 0; } }   // (the leader's view of the nodes lags a heartbeat or two behind a publish: what is still pending after that is real)
             if (pending > 0) { last_repair_ = now(); if (repair_window(step, done, pending)) { cur = done; base = done; t0 = std::chrono::steady_clock::now(); next_snap = snap_every_ > 0 ? (done / snap_every_ + 1) * snap_every_ : 0; continue_after_grow = true; break; } }
           }
@@ -195,7 +195,7 @@ class DistTrainer {
   static inline std::atomic<bool> g_active{false};   // a run is going on (before it starts a stop signal simply ends the process)
   static inline std::atomic<bool> g_stop{false};   // a standing run is ended by SIGINT / SIGTERM: it finishes the step in progress and ends with a final snapshot (a second signal ends it at once)
   int lr_steps() const { return (o_.constant_lr || o_.steps <= 0) ? 0 : o_.steps; }   // what lr_at() gets: 0 = constant after the warm-up
-  double last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0; std::deque<double> grow_hist_;   // grow_hist_: the losses of the last steps at this size (twice grow_every of them)
+  double last_repair_check_ = 0, last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0; std::deque<double> grow_hist_;   // grow_hist_: the losses of the last steps at this size (twice grow_every of them)
   // Has the current size had its say? The mean loss of the last grow_every steps against the grow_every before: if it fell by less than grow_gain, more training at this size no longer helps and
   // capacity (a new block, computing what the model computes now) is what the model lacks. Too few steps at this size to tell: no.
   bool grow_plateau() const {
@@ -433,6 +433,7 @@ class DistTrainer {
   bool plan(const Json& st, Plan& p, std::string& err, bool torn_ok = false) {
     std::map<std::string, Addr> alive;
     for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { std::string ad = n.get("address").s; auto c = ad.rfind(':'); alive[n.get("name").s] = Addr{n.get("name").s, ad.substr(0, c), atoi(ad.c_str() + c + 1)}; }
+    std::map<std::string, double> speed; for (auto& n : st.get("nodes").a) speed[n.get("name").s] = n.get("bench").num(0);   // what each node measured of itself at its start: when two nodes could run the same shards, the faster one does
     std::vector<Addr> all; for (auto& [n, a] : alive) all.push_back(a);
     auto actual = actual_versions(all); auto order = shard_names(cfg_);
     for (auto& sh : order) { long mx = -1; for (auto& [n, m] : actual) { auto it = m.find(sh); if (it != m.end()) mx = std::max(mx, it->second); } if (mx < 0) { err = "no live node holds shard '" + sh + "'"; return false; } ver_[sh] = mx; }
@@ -451,7 +452,7 @@ class DistTrainer {
       size_t pos = 0;
       while (pos < order.size()) {
         std::string best; size_t best_run = 0;
-        for (auto& nd : cd[order[pos]]) { size_t run = 0; while (pos + run < order.size() && cd[order[pos + run]].count(nd)) run++; if (run > best_run) { best_run = run; best = nd; } }
+        for (auto& nd : cd[order[pos]]) { size_t run = 0; while (pos + run < order.size() && cd[order[pos + run]].count(nd)) run++; if (run > best_run || (run == best_run && run > 0 && speed[nd] > speed[best])) { best_run = run; best = nd; } }
         if (best.empty()) { err = "no usable node holds the current version of shard '" + order[pos] + "'"; return false; }
         Hop h; h.a = alive[best]; h.shards.assign(order.begin() + pos, order.begin() + pos + best_run); hops.push_back(h); pos += best_run;
       }

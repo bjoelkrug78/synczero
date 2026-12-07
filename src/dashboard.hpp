@@ -45,7 +45,7 @@ button{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;
 </main><script>window.__S=/*S*/null;</script><script>
 var $=function(id){return document.getElementById(id)};
 function hs(b){var u=['B','KB','MB','GB','TB'],i=0;b=+b||0;while(b>=1000&&i<4){b/=1000;i++}return (i?b.toFixed(1):b.toFixed(0))+' '+u[i]}
-function dur(s){s=+s||0;if(s<90)return s.toFixed(0)+'s';if(s<5400)return Math.floor(s/60)+'m'+('0'+Math.floor(s%60)).slice(-2)+'s';return (s/3600).toFixed(1)+'h'}
+function dur(s){s=Math.max(0,Math.floor(+s||0));var U=[['y',31557600],['mo',2629800],['d',86400],['h',3600],['m',60],['s',1]],o=[],on=false;U.forEach(function(u){var v=Math.floor(s/u[1]);s-=v*u[1];if(v>0||on||u[0]==='s'){on=true;o.push(v+u[0])}});return o.join(' ')}   // 2y 5mo 3d 21h 5m 3s (a year is 365.25 days, a month a twelfth of it)
 function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 function td(r,x,c){var e=el('td',c,x);r.appendChild(e);return e}
 function bar(parts,total){var b=el('div','bar');parts.forEach(function(p){var s=el('span',p.c);s.style.width=(total?Math.min(100,100*p.v/total):0)+'%';b.appendChild(s)});return b}
@@ -80,19 +80,17 @@ function render(s){
   var h=$('health');h.textContent=(s.maintenance?'MAINTENANCE':(s.health||'?'));h.className='badge '+(s.maintenance?'yellow':(s.health||''));
   $('sub').textContent='replication R='+s.replication+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes)+(n.nodes_listed&&n.nodes_listed<n.nodes_total?' · listing '+n.nodes_listed+' of '+n.nodes_total+' nodes':'');
   var c=$('cards');c.textContent='';
-  var lf=s.life||{};if(lf.state)c.appendChild(card('the model',lf.state==='awake'?'awake':'waking',(lf.train_intent?'trains by itself: '+(lf.training==='auto'?'running':lf.training==='waiting'?'waiting':lf.training):'training: '+lf.training)+(lf.note?' · '+lf.note:'')));
+  var md=s.model||{},tt=s.totals||{},au=s.audit||{},nowT=Date.now(),trRate=0;
+  if(prevT&&tt.trained_tokens>=prevT.v&&nowT>prevT.t)trRate=(tt.trained_tokens-prevT.v)/((nowT-prevT.t)/1000);prevT={t:nowT,v:tt.trained_tokens||0};
+  if(md.params>0)c.appendChild(card('network size',hm(md.params)+' parameters',md.layers+' layers, d='+md.d_model+(md.arch==='llama'?' · llama blocks':'')+' · version '+md.version));
   c.appendChild(card('nodes alive',n.nodes_alive+' / '+n.nodes_total,n.machines+' machine(s)'));
   c.appendChild(card('compute threads',String(n.threads_configured),'of '+n.hw_threads_total+' hardware'));
   c.appendChild(card('disk quota',hs(n.disk_quota_bytes),'used '+hs(n.disk_used_bytes)));
   c.appendChild(card('RAM quota',hs(n.ram_quota_bytes),'in use '+hs(n.ram_in_use_bytes)));
-  c.appendChild(card('machine disks free',hs(n.machine_fs_free_bytes),'of '+hs(n.machine_fs_total_bytes)));
   c.appendChild(card('model',hs(n.model_bytes),'x'+s.replication+' = '+hs(n.model_stored_bytes)+' stored'));
   var sv=s.serving||{};if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',(sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model')+(sv.precision==='int8'?' · int8 weights (faster)':' · float32')));
   c.appendChild(card('usable capacity',hs(n.usable_model_bytes),((n.model_fill||0)*100).toFixed(2)+'% full'));
   var dd=s.data||{};if(dd.shards>0)c.appendChild(card('corpus in the swarm',hs(dd.bytes),dd.shards+' chunks, '+dd.copies_min+'+ copies each'+(dd.under_replicated?' ('+dd.under_replicated+' being copied)':'')+(dd.lost?' - '+dd.lost+' LOST':'')));
-  var md=s.model||{},tt=s.totals||{},au=s.audit||{},nowT=Date.now(),trRate=0;
-  if(prevT&&tt.trained_tokens>=prevT.v&&nowT>prevT.t)trRate=(tt.trained_tokens-prevT.v)/((nowT-prevT.t)/1000);prevT={t:nowT,v:tt.trained_tokens||0};
-  if(md.params>0)c.appendChild(card('network size',hm(md.params)+' parameters',md.layers+' layers, d='+md.d_model+(md.arch==='llama'?' · llama blocks':'')+' · version '+md.version));
   if(tt.trained_tokens>=0)c.appendChild(card('trained on',hm(tt.trained_tokens)+' tokens',trRate>0?hm(trRate)+' tokens/s now':'idle'));
   if(tt.requests>=0)c.appendChild(card('answered',hm(tt.served_new_tokens||0)+' tokens',(tt.requests||0)+' requests · '+(tt.serve_tok_s_60s||0).toFixed(1)+' tokens/s over the last minute'));
   if(au.runs>0||(au.distrusted&&au.distrusted.length))c.appendChild(card('audits',au.runs+' runs',(au.mismatches||0)+' mismatches'+((au.distrusted||[]).length?' · distrusted: '+au.distrusted.join(', '):'')));
