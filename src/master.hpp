@@ -1300,7 +1300,7 @@ class Master {
         .set("model_bytes", model_bytes).set("model_stored_bytes", model_bytes * (size_t)R).set("usable_model_bytes", total_quota / std::max(R, 1))
         .set("model_fill", total_quota ? (double)(model_bytes * (size_t)R) / total_quota : 0.0);
     Json mj = Json::object(); { std::error_code sec; const auto sp = std::filesystem::space(dir_, sec);
-      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("update", update_json()).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", host_ + ":" + std::to_string(http_port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", os::rss_bytes())
+      mj.set("role", "master").set("tokenizer", tokenizer_json()).set("owner", owner_pk_.substr(0, 16)).set("numerics", numerics_).set("update", update_json()).set("trainers", trainer_list_locked()).set("term", (long)term_).set("swarm_id", swarm_id_).set("address", (http_adv_.empty() || http_adv_ == "0.0.0.0" ? host_ : http_adv_) + ":" + std::to_string(http_port_)).set("control_address", (ctl_adv_.empty() ? host_ : ctl_adv_) + ":" + std::to_string(port_)).set("control_port", port_).set("uptime_s", now() - started_).set("rss_bytes", os::rss_bytes())
         .set("hw_threads", (int)std::thread::hardware_concurrency()).set("load1", os::load_average()).set("state_dir", dir_).set("state_dir_fs_free_bytes", (size_t)(sec ? 0 : sp.available)); }
     Json reqs = Json::object(), ra = Json::array(), rr = Json::array();
     { std::lock_guard<std::mutex> lk2(rmu_); char idb[24]; double t = now();

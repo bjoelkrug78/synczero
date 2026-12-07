@@ -3,7 +3,7 @@
 name: windows
 on:
   push:
-    branches: [main]
+    branches: [main, v0.8.1]
   workflow_dispatch:
 jobs:
   build:
@@ -43,3 +43,11 @@ jobs:
         if: always()
         run: |
           if ! grep -q "^main.cpp exit 0" out/log.txt || grep -q "did not compile" out/log.txt; then echo "::error title=windows verdict::the program or a test did not compile - see the annotations above"; exit 1; fi
+      - name: keep the program (a download for testing, no release needed)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synczero-windows-x86_64
+          path: out/synczero.exe
+          if-no-files-found: ignore
+          retention-days: 14

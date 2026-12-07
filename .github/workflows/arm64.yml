@@ -3,7 +3,7 @@
 name: arm64
 on:
   push:
-    branches: [main]
+    branches: [main, v0.8.1]
   workflow_dispatch:
 jobs:
   build:
@@ -46,3 +46,11 @@ jobs:
         run: |
           msg=$(cat out/log.txt | cut -c1-230 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=static musl results::${msg}"
+      - name: keep the package (a download for testing, no release needed)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synczero-linux-arm64-static
+          path: dist/*.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
