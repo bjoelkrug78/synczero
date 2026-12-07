@@ -58,6 +58,7 @@ template <class H> class WebDoor {
     // the page and the core need no code (the page asks the visitor's code from the link); everything that touches the model does
     if (method == "GET" && (path == "/" || path == "/helper")) { const std::string p = file(o_.dir + "/helper.html"); return void(p.empty() ? reply(fd, 404, "the page (web/helper.html) is not here: --web-dir DIR") : reply(fd, 200, p, "text/html; charset=utf-8")); }
     if (method == "GET" && path == "/helper.wasm") { const std::string w = file(o_.dir + "/helper.wasm"); return void(w.empty() ? reply(fd, 404, "web/helper.wasm is not here") : reply(fd, 200, w, "application/wasm")); }
+    if (method == "GET" && path == "/h/stats") return void(reply(fd, 200, stats(), "application/json"));   // (public: numbers only, to show on the page)
     std::string code = header("x-code"); if (code.empty()) { const size_t p = query.find("code="); if (p != std::string::npos) { code = query.substr(p + 5); code = code.substr(0, code.find('&')); } }
     if (!o_.code.empty() && code != o_.code) return void(reply(fd, 403, "this helper page needs its code (open the link you were given)"));
     std::string out; const std::string who = "web:" + peer;
@@ -73,6 +74,12 @@ template <class H> class WebDoor {
       return void(reply(fd, 200, clean(r)));
     }
     reply(fd, 404, "not found");
+  }
+  // What the page shows before anybody starts: the size of the model, the work done so far, and how many helpers sent something lately (distinct addresses, last 5 minutes; no address leaves this process).
+  std::string stats() {
+    const Config& c = h_.config(); double params = 0; for (auto& sp : model_specs(c)) params += (double)spec_numel(sp); size_t active = 0; const double t = now_s();
+    { std::lock_guard<std::mutex> lk(mu_); for (auto& kv : last_push_) if (t - kv.second < 300) active++; }
+    char b[300]; snprintf(b, sizeof b, "{\"parameters\":%.0f,\"version\":%ld,\"arrivals\":%ld,\"tokens\":%.0f,\"helpers_now\":%zu}", params, h_.version(), h_.arrivals(), h_.tokens(), active); return b;
   }
   // The update must decode, hold only finite numbers, and not be o_.outlier_x times larger than the median of the recent accepted ones.
   bool plausible(const std::string& payload, bool q8, double& norm) {

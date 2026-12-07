@@ -14,6 +14,8 @@ label{display:flex;justify-content:space-between;gap:10px;align-items:center}inp
 </style></head><body><main>
 <h1>synczero helper</h1>
 <p class="mut">This page lends your device's processor to the training of a shared language model. Nothing is installed; closing the page stops it.</p>
+<div class="card grid"><div><div class="k">Model size</div><div class="v" id="s_par">-</div></div><div><div class="k">Helpers now</div><div class="v" id="s_help">-</div></div>
+<div><div class="k">Updates applied</div><div class="v" id="s_arr">-</div></div><div><div class="k">Tokens trained</div><div class="v" id="s_tok">-</div></div></div>
 <div class="card"><button id="go">Start helping</button><p class="mut" id="state" style="margin-top:10px">Not started.</p></div>
 <div class="card grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
 <div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div>
@@ -58,6 +60,8 @@ async function run(m) {
     postMessage({ t: 'round', n, loss, ms: performance.now() - t0, ans });
   }
 }`;
+function big(x) { return x >= 1e9 ? (x / 1e9).toFixed(2) + ' B' : x >= 1e6 ? (x / 1e6).toFixed(2) + ' M' : x >= 1e3 ? (x / 1e3).toFixed(1) + ' k' : String(Math.round(x)); }
+async function stats() { try { const j = await (await fetch('/h/stats')).json(); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
 const $ = id => document.getElementById(id); let worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
 const code = new URLSearchParams(location.search).get('code') || '';
 function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent.slice(0, 4000); }
@@ -74,4 +78,5 @@ $('go').onclick = () => {
   $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
 };
 </script></body></html>
+<script>stats(); setInterval(stats, 5000);</script>
 <script>if (new URLSearchParams(location.search).get('auto')) setTimeout(() => $('go').click(), 300);</script>
