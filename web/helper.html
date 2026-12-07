@@ -17,6 +17,7 @@ label{display:flex;justify-content:space-between;gap:10px;align-items:center}inp
 <div class="card grid"><div><div class="k">Model size</div><div class="v" id="s_par">-</div></div><div><div class="k">Helpers now</div><div class="v" id="s_help">-</div></div>
 <div><div class="k">Updates applied</div><div class="v" id="s_arr">-</div></div><div><div class="k">Tokens trained</div><div class="v" id="s_tok">-</div></div></div>
 <div class="card"><div class="k">Training loss of the network (lower is better)</div><canvas id="chart" height="110" style="width:100%;display:block"></canvas><p class="mut" id="lossnote">waiting for the first updates...</p></div>
+<div class="card"><div class="k">Where the nodes are</div><canvas id="map" height="150" style="width:100%;display:block"></canvas><p class="mut" id="mapnote">no node has said where it is yet (a node can: synczero node --location Berlin)</p></div>
 <div class="card"><button id="go">Start helping</button><p class="mut" id="state" style="margin-top:10px">Not started.</p></div>
 <div class="card"><div class="k" style="margin-bottom:6px">Your contribution</div><div class="grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Tokens you trained</div><div class="v" id="mytok">0</div></div><div><div class="k">All-time (this browser)</div><div class="v" id="alltok">0</div></div><div><div class="k">Share of the network</div><div class="v" id="share">-</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
 <div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div></div>
@@ -63,6 +64,10 @@ async function run(m) {
 }`;
 function big(x) { return x >= 1e9 ? (x / 1e9).toFixed(2) + ' B' : x >= 1e6 ? (x / 1e6).toFixed(2) + ' M' : x >= 1e3 ? (x / 1e3).toFixed(1) + ' k' : String(Math.round(x)); }
 let lastStats = null;
+function drawMap(ns) { const c = $('map'), r = devicePixelRatio || 1, w = c.width = c.clientWidth * r, h = c.height = 150 * r, g = c.getContext('2d'), fg = getComputedStyle(document.body).getPropertyValue('--mut').trim() || '#888', ac = getComputedStyle(document.body).getPropertyValue('--acc').trim() || '#1f6f5c';
+  g.clearRect(0, 0, w, h); g.strokeStyle = fg; g.globalAlpha = .35; g.lineWidth = 1; for (let lon = -180; lon <= 180; lon += 30) { const x = (lon + 180) / 360 * w; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); } for (let lat = -60; lat <= 60; lat += 30) { const y = (90 - lat) / 180 * h; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
+  g.globalAlpha = 1; g.fillStyle = ac; const seen = {}; ns.forEach(n => { const x = (n.lon + 180) / 360 * w, y = (90 - n.lat) / 180 * h, k = n.lat + ',' + n.lon; seen[k] = (seen[k] || 0) + 1; g.beginPath(); g.arc(x, y, (4 + 2 * Math.min(seen[k] - 1, 4)) * r, 0, 7); g.globalAlpha = .75; g.fill(); });
+  if (ns.length) $('mapnote').textContent = ns.length + ' node' + (ns.length > 1 ? 's' : '') + ' in ' + Object.keys(seen).length + ' place' + (Object.keys(seen).length > 1 ? 's' : '') + ': ' + [...new Set(ns.map(n => n.place).filter(Boolean))].join(', '); }
 function draw(v) { const c = $('chart'), w = c.width = c.clientWidth * (devicePixelRatio || 1), h = c.height = 110 * (devicePixelRatio || 1), g = c.getContext('2d'); g.clearRect(0, 0, w, h); if (v.length < 2) return;
   const sm = v.map((_, i) => { let a = 0, n = 0; for (let k = Math.max(0, i - 4); k <= i; k++) { a += v[k]; n++; } return a / n; }); const lo = Math.min(...sm), hi = Math.max(...sm), pad = 8 * (devicePixelRatio || 1);
   const col = getComputedStyle(document.body).getPropertyValue('--acc') || '#1f6f5c'; g.strokeStyle = col.trim(); g.lineWidth = 2 * (devicePixelRatio || 1); g.beginPath();
@@ -70,7 +75,7 @@ function draw(v) { const c = $('chart'), w = c.width = c.clientWidth * (devicePi
   $('lossnote').textContent = 'from ' + sm[0].toFixed(2) + ' to ' + sm[sm.length - 1].toFixed(2) + ' over the last ' + v.length + ' updates'; }
 function mine() { let a = 0; try { a = +localStorage.getItem('synczero_tokens') || 0; } catch (e) {} return a; }
 function showMine(session) { $('mytok').textContent = big(session); $('alltok').textContent = big(mine() + 0); $('share').textContent = lastStats && lastStats.tokens > 0 ? (100 * Math.min(1, session / lastStats.tokens)).toFixed(session > 0 && session / lastStats.tokens < 0.001 ? 3 : 1) + ' %' : '-'; }
-async function stats() { try { const j = await (await fetch('/h/stats')).json(); lastStats = j; draw(j.loss || []); showMine(sessionTokens); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
+async function stats() { try { const j = await (await fetch('/h/stats')).json(); lastStats = j; draw(j.loss || []); drawMap(j.nodes || []); showMine(sessionTokens); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
 const $ = id => document.getElementById(id); let sessionTokens = 0, worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
 const code = new URLSearchParams(location.search).get('code') || '';
 function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent.slice(0, 4000); }

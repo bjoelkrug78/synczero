@@ -126,6 +126,11 @@ class HolderFront : public OuterFeed {
     for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); }
     cv_.notify_all(); cv_.wait_for(lk, std::chrono::seconds(15), [&] { return active_ == 0; });
   }
+  // The trainer in outer mode is not running (it has not started yet, or has ended for lack of helpers): PULL and PUSH are answered "try again" instead of being queued, and what is queued is answered now.
+  void set_open(bool open, const std::string& why = "ERR the trainer is not running: try again in a moment") {
+    std::unique_lock<std::mutex> lk(mu_); open_ = open; if (open) return;
+    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); } cv_.notify_all();
+  }
   std::string handle(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
     { std::lock_guard<std::mutex> lk(mu_); if (stopping_) { out.clear(); return "ERR stopping: the coordinator is ending; push to the next one"; } active_++; }
     struct Guard { HolderFront* f; ~Guard() { std::lock_guard<std::mutex> lk(f->mu_); f->active_--; f->cv_.notify_all(); } } guard{this};
@@ -137,6 +142,7 @@ class HolderFront : public OuterFeed {
     if (!allow_any && !(allow_web && peer.rfind("web:", 0) == 0) && !(peer.size() == 64 && allow.count(peer))) { log("refused " + (peer.empty() ? std::string("an unsecured connection") : "the key " + peer) + " (the owner allows it with --allow " + (peer.empty() ? "KEY" : peer) + ")"); return peer.empty() ? "ERR not allowed: this connection is not secured, so there is no key to check (between two machines it always is; on ONE machine set SYNCZERO_SECURE=always on both sides)" : "ERR not allowed: your key is '" + peer + "'; the owner adds it with --allow " + peer; }
     if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined; the model it will pull is at step " + std::to_string(snap_));
       return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(snap_); }
+    if ((cmd == "PULL" || cmd == "PUSH") && !open_) return "ERR the trainer is not running: try again in a moment";
     if (cmd == "PULL") {
       std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) return "ERR the trainer has not started yet: try again";
       if (cache_ver_ != snap_ || cache_.empty()) { std::string w; if (!pull_(w)) return "ERR cannot read the model from the swarm"; cache_.swap(w); cache_ver_ = snap_; }
@@ -169,7 +175,7 @@ class HolderFront : public OuterFeed {
   struct Pending { OuterArrival a; bool done = false; std::string reply; };
   void finish(const std::string& r) { if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); } cv_.notify_all(); }
   Config c_; std::string tok_; std::function<bool(std::string&)> pull_; std::mutex mu_; std::condition_variable cv_; std::deque<std::shared_ptr<Pending>> q_; std::shared_ptr<Pending> cur_;
-  std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false, stopping_ = false; int active_ = 0; double tokens_ = 0;
+  std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false, stopping_ = false, open_ = true; int active_ = 0; double tokens_ = 0;
 };
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

@@ -753,6 +753,21 @@ static int cmd_islands_serve() {
 }
 // synczero islands serve --at-holders ...: the same coordinator protocol, but the outer step is applied WHERE THE SHARDS LIVE (src/dtrain.hpp, outer mode): this process keeps no model and no momentum; it queues the arrivals,
 // serves pulls from the model the swarm serves (its last snapshot, every --publish-every arrivals) and runs the swarm's trainer in outer mode. Same options as without --at-holders; the model stays in service throughout.
+// A slice of the swarm's own corpus for the browser helpers to train on: random places in random chunks, about `want` bytes (the chunks come from the nodes that hold them).
+static std::string swarm_text_slice(const std::string& http, size_t want) {
+  Json j = Json::parse(http_call(http, "GET", "/data/manifest")); std::vector<data::Shard> v;
+  for (auto& e : j.get("shards").a) { if (e.a.size() < 3) continue; data::Shard d; d.name = e.a[0].s; d.size = (size_t)e.a[1].num(); d.hash = e.a[2].s; if (data::valid_name(d.name) && d.size) v.push_back(d); }
+  if (v.empty()) return "";
+  std::mt19937_64 g((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count()); std::string out; std::set<std::string> tried;
+  for (int guard = 0; out.size() < want && guard < 64; guard++) {
+    const data::Shard& sh = v[g() % v.size()]; if (!tried.insert(sh.name).second && tried.size() < v.size()) continue;
+    Json req = Json::object(), arr = Json::array(); arr.push(sh.name); req.set("names", arr); Json hj = Json::parse(http_call(http, "POST", "/data/holders", req.dump()));
+    data::Segment sg; sg.shard = sh.name; const size_t take = std::min(sh.size, want - out.size()); sg.off = sh.size > take ? g() % (sh.size - take + 1) : 0; sg.len = take;
+    for (auto& kv : hj.o) for (auto& h : kv.second.a) sg.holders.push_back(h.s);
+    std::string part, e; if (data::fetch_segment(sg, nullptr, part, e)) out += part;
+  }
+  return out;
+}
 static int cmd_islands_serve_holders() {
   const std::string work = opt("--dir", os::home_dir() + "/.synczero/islands"), http = resolve_http(opt("--master", "")); std::filesystem::create_directories(work);
   const crypto::KeyPair* ok = auth::owner_key(); if (!ok) { fprintf(stderr, "synczero islands serve needs the owner's key (it trains the swarm's model): --owner-key FILE or $SYNCZERO_OWNER_KEY\n"); return 2; }
@@ -772,18 +787,34 @@ static int cmd_islands_serve_holders() {
   if (!front.allow_any && front.allow.empty()) printf("[islands] nobody is allowed yet: an island prints its key when it starts; add it with --allow KEY (or --allow-any on a network you trust)\n");
   fflush(stdout); sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; DistTrainer::request_stop(); });
   std::thread srv([&] { islands::run_server(front, ls, g_islands_stop); });
-  std::thread web_thread; int web_ls = -1; std::unique_ptr<islands::WebDoor<islands::HolderFront>> door;
+  std::atomic<bool> trainer_up{false}; std::thread web_thread; int web_ls = -1; std::unique_ptr<islands::WebDoor<islands::HolderFront>> door;
   if (opt("--web-port", "") != "") {
     islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
-    wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd);
+    wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd); else wo.text_fn = [http] { return swarm_text_slice(http, 2u << 20); };
+    wo.trainer_running = [&] { return trainer_up.load(); };
+    wo.nodes_fn = [http] { Json st = Json::parse(http_call(http, "GET", "/status")); std::string o = "["; for (auto& n : st.get("nodes").a) { if (n.get("lat").is_null() || n.get("lon").is_null() || (n.get("lat").num() == 0 && n.get("lon").num() == 0 && n.get("place").s.empty())) continue; char b[64]; snprintf(b, sizeof b, "%s{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"", o.size() > 1 ? "," : "", n.get("lat").num(), n.get("lon").num()); std::string pl = n.get("place").s; for (auto& c : pl) if (c == '"' || c == '\\' || (unsigned char)c < 32) c = ' '; o += b + pl + "\"}"; } return o + "]"; };
     front.allow_web = true; door = std::make_unique<islands::WebDoor<islands::HolderFront>>(front, wo); web_ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7300));
     if (web_ls < 0) { perror("islands: web port"); return 1; }
     printf("[islands] the browser helper page is on port %d: open http://THIS-COMPUTER:%d/helper%s in a browser (page files from %s; %zu bytes of training text)\n", net::bound_port(web_ls), net::bound_port(web_ls), wo.code.empty() ? "" : ("?code=" + wo.code).c_str(), wo.dir.c_str(), wo.text.size()); fflush(stdout);
-    if (wo.text.empty()) printf("[islands] warning: no --web-data, so a browser has nothing to train on\n");
+    if (wo.text.empty() && !wo.text_fn) printf("[islands] warning: no training text for browsers\n");
     web_thread = std::thread([&] { door->run(web_ls, g_islands_stop); });
   }
   DTrainOpts o; o.master = http; o.steps = 0; o.ram = true; o.snapshot_every = (int)publish_every; o.outer = &front; o.outer_p = islands::OuterParams{(float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), N, (long)optd("--max-stale", 0)}; o.trainer = "islands";
-  const int rc = DistTrainer(o).run();
+  int rc = 0;
+  if (!has_flag("--lazy")) { trainer_up = true; rc = DistTrainer(o).run(); trainer_up = false; }
+  else {   // LAZY (the node starts this by itself): the door is open all the time, the trainer in outer mode runs only while browser helpers are there, and the swarm's normal training waits for it (the node's supervisor reads /h/stats)
+    const double idle_s = optd("--idle-s", 180); std::atomic<bool> running{false}; double started = 0;
+    front.set_open(false); printf("[islands] waiting for helpers; the swarm trains by itself until one opens the page\n"); fflush(stdout);
+    std::thread watch([&] { while (!g_islands_stop) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); if (running && islands::WebDoor<islands::HolderFront>::clock_s() - started > 8 && door && door->last_activity() > 0 && islands::WebDoor<islands::HolderFront>::clock_s() - door->last_activity() > idle_s) { printf("[islands] no helper for %.0f s: the trainer in outer mode ends and the swarm's own training goes on\n", idle_s); fflush(stdout); DistTrainer::request_stop(); started = 1e18; } } });
+    while (!g_islands_stop) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500)); if (!door || door->active_helpers() == 0) continue;
+      try { const Json st = Json::parse(http_call(http, "GET", "/status")); if (!st.get("life").get("train_intent").b) continue; } catch (std::exception&) { continue; }   // (the owner turned training off: helpers wait)
+      printf("[islands] a helper is here: the trainer in outer mode starts (the swarm's own training steps aside)\n"); fflush(stdout);
+      running = true; started = islands::WebDoor<islands::HolderFront>::clock_s(); trainer_up = true; front.set_open(true); rc = DistTrainer(o).run(); trainer_up = false; running = false; front.set_open(false);
+      if (!g_islands_stop) std::this_thread::sleep_for(std::chrono::seconds(5));   // (a refusal - another trainer still runs - is tried again)
+    }
+    g_islands_stop = true; if (watch.joinable()) watch.join();
+  }
   front.shutdown(); g_islands_stop = true; srv.join(); if (web_thread.joinable()) { web_thread.join(); sock::close(web_ls); } sock::close(ls);
   printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", front.arrivals(), front.tokens(), front.version()); return rc;
 }
@@ -1190,7 +1221,7 @@ int main(int argc, char** argv) {
           mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jaddr + " (a relay: it needs no open port)").c_str());
           if (!has_flag("--direct")) { wo.relay = jaddr; wo.relay_key = seedkey; wo.eligible = false; }
         } }
-      wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
+      wo.helper_port = (int)optd("--helper-port", 7300); wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
       wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there

@@ -79,6 +79,7 @@ struct WorkerOpts {
   int http_map = 0;   // the leader's API port (--http-port): forwarded too when the node asks the router; from the internet it serves only what other nodes need (net::api_public_ok)
   bool upnp_force = false;   // --upnp: ask even when nothing says the node is meant to be reached from outside
   bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
+  int helper_port = 7300;   // the browser-helper door (src/webdoor.hpp) on the node that holds the owner key: 0 = none (--helper-port); the page files are web/ next to the program
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
   bool autoupdate = true;   // install the owner's newer releases by itself (--no-autoupdate; SYNCZERO_AUTOUPDATE=off)
@@ -136,7 +137,7 @@ class Worker {
       relay_host = relays[0].first; relay_port = relays[0].second;
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
-    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_backups();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -525,6 +526,35 @@ class Worker {
     if (fs::exists(o_.dir + "/owner.key")) return 1;
     std::lock_guard<std::mutex> lk(lmu_); return trainers_.count(crypto::hex(node_key_.pk, 32)) ? 2 : 0;
   }
+  // ---- browser helpers (docs/BROWSER-HELPER.md): on the node that holds the owner key a child process, `synczero islands serve --at-holders --lazy --web-port P`, keeps the helper page open. While a browser is
+  // helping, that process runs the trainer in outer mode, and this node's normal trainer steps aside (the swarm accepts one trainer); when the helpers are gone it ends, and the normal trainer starts again.
+  std::atomic<pid_t> door_pid_{-1}; std::atomic<double> door_asked_{0}; std::atomic<bool> door_hold_{false};
+  bool helpers_hold() {   // asked at most every 2 seconds: is a browser helping (or is the outer-mode trainer still running)?
+    if (o_.helper_port <= 0 || door_pid_ <= 0) return false; const double t = now_s(); if (t - door_asked_ < 2) return door_hold_;
+    door_asked_ = t; bool h = false; try { const Json j = Json::parse(net::http_call("127.0.0.1:" + std::to_string(o_.helper_port), "GET", "/h/stats")); h = j.get("active").num() > 0 || j.get("trainer").b; } catch (std::exception&) {}
+    if (h != door_hold_.load()) { door_hold_ = h; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), h ? "a browser helper is here: the swarm's own training steps aside for it" : "no browser helper any more: the swarm's own training goes on"); fflush(stderr); }
+    return h;
+  }
+  void supervise_door() {
+    if (o_.helper_port <= 0 || getenv("SYNCZERO_NO_HELPERS")) return;
+    std::thread([this] {
+      const std::string okey = o_.dir + "/owner.key"; double next_try = 0, backoff = 5, started = 0; bool noted = false;
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000)); bool down; { std::lock_guard<std::mutex> lk(trmu_); down = shutting_down_; }
+        pid_t child = door_pid_;
+        if (child > 0) { int rc = -1; if (os::reap(child, &rc)) { door_pid_ = -1; door_hold_ = false; backoff = (now_s() - started > 120) ? 5 : std::min(60.0, backoff * 2); next_try = now_s() + backoff; fprintf(stderr, "[worker %s] the browser-helper door has ended (exit %d, log: %s/helperdoor.log)\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str()); fflush(stderr); }
+          else if (down) os::stop(child);
+          continue; }
+        if (down || now_s() < next_try || !fs::exists(okey)) continue;
+        const std::string exe = os::exe_path(); if (exe.empty()) continue; const std::string web = fs::path(exe).parent_path().string() + "/web";
+        if (!fs::exists(web + "/helper.html") || !fs::exists(web + "/helper.wasm")) { if (!noted) { noted = true; fprintf(stderr, "[worker %s] no browser-helper page next to the program (%s/helper.html): browsers cannot help here (the release packages contain it)\n", net::disp(o_.name).c_str(), web.c_str()); } continue; }
+        std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
+        std::vector<std::string> v = {"synczero", "islands", "serve", "--at-holders", "--lazy", "--master", http, "--owner-key", okey, "--web-port", std::to_string(o_.helper_port), "--web-dir", web, "--port", "0", "--islands", "2", "--publish-every", "5", "--dir", o_.dir + "/helperdoor"}; if (const char* e = getenv("SYNCZERO_HELPER_IDLE_S")) { v.push_back("--idle-s"); v.push_back(e); }
+        const pid_t pid = (pid_t)os::spawn(exe, v, {o_.dir + "/helperdoor.log", true}); if (pid <= 0) { next_try = now_s() + 30; continue; }
+        door_pid_ = pid; started = now_s(); fprintf(stderr, "[worker %s] browser helpers are welcome: open http://THIS-COMPUTER:%d/helper in a browser on this network (log: %s/helperdoor.log)\n", net::disp(o_.name).c_str(), o_.helper_port, o_.dir.c_str()); fflush(stderr);
+      }
+    }).detach();
+  }
   void supervise_trainer() {
     std::thread([this] {
       std::string running; double next_try = 0, backoff = 5, started = 0, last_note = 0; bool told = false; int was_able = 0;
@@ -532,7 +562,7 @@ class Worker {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         const int able = may_train();
         if (able != was_able) { was_able = able; if (able) { fprintf(stderr, "[worker %s] this node %s: it keeps the swarm's trainer running whenever the model is whole and the swarm has a corpus (synczero ctl train off stops that)\n", net::disp(o_.name).c_str(), able == 1 ? "holds the owner's key" : "has been allowed by the owner to train"); fflush(stderr); } else { fprintf(stderr, "[worker %s] this node may not run the swarm's trainer (any more)\n", net::disp(o_.name).c_str()); fflush(stderr); } }
-        std::string args; const bool on = able && read_intent(args); pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
+        std::string args; const bool want = able && read_intent(args), hold = want && helpers_hold(), on = want && !hold; pid_t child; bool down; { std::lock_guard<std::mutex> lk(trmu_); child = trainer_pid_; down = shutting_down_; }
         trainer_state_ = child > 0 ? 2 : (able ? 1 : 0);   // (told to the leader with every heartbeat)
         if (!able && child <= 0) continue;
         if (child > 0) {
@@ -541,7 +571,7 @@ class Worker {
             { std::lock_guard<std::mutex> lk(trmu_); trainer_pid_ = -1; } trainer_state_ = able ? 1 : 0; told = false;
             backoff = (now_s() - started > 120) ? 5 : std::min(30.0, backoff * 2); next_try = now_s() + (rc == 0 ? 2.0 : backoff);
             fprintf(stderr, "[worker %s] the swarm's trainer has ended (exit %d, log: %s/trainer.log)%s\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str(), on && !down ? "; it will be started again" : ""); fflush(stderr);
-          } else if ((!on || args != running) && !told) { os::stop(child); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), !able ? "this node may not train any more" : on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
+          } else if ((!on || args != running) && !told) { os::stop(child); told = true; fprintf(stderr, "[worker %s] %s: the trainer is asked to stop (it ends with a final snapshot)\n", net::disp(o_.name).c_str(), !able ? "this node may not train any more" : hold ? "browser helpers took over the training" : on ? "the training options changed" : "the swarm no longer trains by itself"); fflush(stderr); }
           continue;
         }
         if (!on || down || now_s() < next_try) continue;
