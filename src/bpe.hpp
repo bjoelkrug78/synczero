@@ -16,7 +16,9 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifndef SWARM_NO_NET   // (the browser's WebAssembly build has no sockets: it needs the tokenizer, not what a model records about it)
 #include "data.hpp"
+#endif
 
 namespace swarm {
 namespace bpe {
@@ -96,7 +98,9 @@ struct Tokenizer {
     t = Tokenizer(); for (size_t i = 0; i < n; i++) { int a, b; if (!(in >> a >> b) || a < 0 || b < 0 || a >= 256 + (int)i || b >= 256 + (int)i) return false; t.merges.push_back({a, b}); }
     t.rebuild(); return true;
   }
+#ifndef SWARM_NO_NET
   std::string hash() const { return data::content_hash(serialize()); }   // what a model records about its tokenizer
+#endif
   // The same thing on one line without spaces ("<merges>:<a>,<b>;<a>,<b>;..."): how the swarm's replicated state carries it.
   std::string to_line() const { std::string s = std::to_string(merges.size()) + ":"; for (auto& m : merges) { s += std::to_string(m.first); s += ','; s += std::to_string(m.second); s += ';'; } return s; }
   static bool from_line(const std::string& s, Tokenizer& t) {

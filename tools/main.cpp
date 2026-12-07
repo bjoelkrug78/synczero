@@ -18,6 +18,7 @@
 #include "bpe.hpp"
 #include "grow.hpp"
 #include "islands.hpp"
+#include "webdoor.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -771,9 +772,19 @@ static int cmd_islands_serve_holders() {
   if (!front.allow_any && front.allow.empty()) printf("[islands] nobody is allowed yet: an island prints its key when it starts; add it with --allow KEY (or --allow-any on a network you trust)\n");
   fflush(stdout); sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; DistTrainer::request_stop(); });
   std::thread srv([&] { islands::run_server(front, ls, g_islands_stop); });
+  std::thread web_thread; int web_ls = -1; std::unique_ptr<islands::WebDoor<islands::HolderFront>> door;
+  if (opt("--web-port", "") != "") {
+    islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
+    wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd);
+    front.allow_web = true; door = std::make_unique<islands::WebDoor<islands::HolderFront>>(front, wo); web_ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7300));
+    if (web_ls < 0) { perror("islands: web port"); return 1; }
+    printf("[islands] the browser helper page is on port %d: open http://THIS-COMPUTER:%d/helper%s in a browser (page files from %s; %zu bytes of training text)\n", net::bound_port(web_ls), net::bound_port(web_ls), wo.code.empty() ? "" : ("?code=" + wo.code).c_str(), wo.dir.c_str(), wo.text.size()); fflush(stdout);
+    if (wo.text.empty()) printf("[islands] warning: no --web-data, so a browser has nothing to train on\n");
+    web_thread = std::thread([&] { door->run(web_ls, g_islands_stop); });
+  }
   DTrainOpts o; o.master = http; o.steps = 0; o.ram = true; o.snapshot_every = (int)publish_every; o.outer = &front; o.outer_p = islands::OuterParams{(float)optd("--outer-lr", 1.0), (float)optd("--momentum", 0.5), (float)optd("--stale-alpha", 0.5), N, (long)optd("--max-stale", 0)}; o.trainer = "islands";
   const int rc = DistTrainer(o).run();
-  front.shutdown(); g_islands_stop = true; srv.join(); sock::close(ls);
+  front.shutdown(); g_islands_stop = true; srv.join(); if (web_thread.joinable()) { web_thread.join(); sock::close(web_ls); } sock::close(ls);
   printf("[islands] done: %ld arrivals, %.0f training tokens, version %ld\n", front.arrivals(), front.tokens(), front.version()); return rc;
 }
 // synczero island --coordinator HOST:PORT --data FILE_OR_DIR [--id NAME] [--local-steps 25] [--rounds 0] [--batch 4] [--lr 3e-3] [--f32] [--coordinator-key KEY] [--key FILE] [--delay-ms N]

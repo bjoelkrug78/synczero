@@ -1,0 +1,84 @@
+// The WEB DOOR of an islands coordinator: a plain HTTP listener through which a BROWSER is an island (web/helper.html + web/helper.wasm = the same training core as `synczero island`, built for WebAssembly).
+//   GET  /helper (or /)      the page            GET /helper.wasm  the core
+//   POST /h/hello            -> X-Line: "OK vocab d layers heads ctx ff version"; body: the tokenizer
+//   GET  /h/text             -> a slice of the training text (the visitor trains on it: whoever opens the page can read it)
+//   POST /h/pull             -> X-Line: "OK version"; body: the weights (float32)
+//   POST /h/push             headers X-Base, X-Fmt (q8|f32), X-Tokens; body: the pseudo-gradient -> body: the coordinator's answer line
+// Safeguards (this port may face the internet): an optional shared code (--web-code; sent as ?code= / X-Code), a limit on the body, a limit on connections and on pushes per address, and an update whose size
+// is far out of line with the recent ones (or not a number) is refused before it reaches the outer step.
+#pragma once
+#include <atomic>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include "islands.hpp"
+
+namespace swarm::islands {
+
+struct WebDoorOpts {
+  std::string dir = "web", text, code; size_t max_body = 128u << 20, text_bytes = 2u << 20; int max_conn_per_ip = 4; double min_push_gap_s = 2.0; int outlier_x = 5;
+  std::function<void(const std::string&)> log = [](const std::string&) {};
+};
+
+template <class H> class WebDoor {
+ public:
+  WebDoor(H& h, WebDoorOpts o) : h_(h), o_(std::move(o)) {}
+  void run(int listen_fd, std::atomic<bool>& stop) {
+    while (!stop) {
+      pollfd p{}; p.fd = listen_fd; p.events = POLLIN; if (sock::poll(&p, 1, 200) <= 0) continue; sockaddr_in pa{}; socklen_t pl = sizeof pa;
+      const int fd = accept(listen_fd, (sockaddr*)&pa, &pl); if (fd < 0) continue; char ip[INET_ADDRSTRLEN] = ""; inet_ntop(AF_INET, &pa.sin_addr, ip, sizeof ip); const std::string peer = ip;
+      { std::lock_guard<std::mutex> lk(mu_); if (conn_[peer] >= o_.max_conn_per_ip) { sock::close(fd); continue; } conn_[peer]++; }
+      std::thread([this, fd, peer] { try { serve(fd, peer); } catch (std::exception&) {} sock::close(fd); std::lock_guard<std::mutex> lk(mu_); conn_[peer]--; }).detach();
+    }
+  }
+ private:
+  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_; std::vector<double> norms_;
+  static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  static std::string file(const std::string& p) { std::ifstream f(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); }
+  static bool reply(int fd, int code, const std::string& body, const std::string& type = "text/plain; charset=utf-8", const std::string& extra = "") {
+    const char* msg = code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : "Error";
+    std::string h = "HTTP/1.1 " + std::to_string(code) + " " + msg + "\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nCache-Control: no-store\r\nConnection: close\r\nAccess-Control-Expose-Headers: X-Line\r\n" + extra + "\r\n";
+    return net::send_fd(fd, h.data(), h.size()) && net::send_fd(fd, body.data(), body.size());
+  }
+  static std::string clean(std::string s) { for (auto& c : s) if (c == '\r' || c == '\n') c = ' '; return s; }
+  void serve(int fd, const std::string& peer) {
+    net::set_timeout(fd, 15000); std::string buf; char tmp[8192]; size_t hend;
+    while ((hend = buf.find("\r\n\r\n")) == std::string::npos) { if (buf.size() > 16384) return; ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; buf.append(tmp, (size_t)n); }
+    const std::string head = buf.substr(0, hend); std::string body = buf.substr(hend + 4); const size_t sp1 = head.find(' '), sp2 = head.find(' ', sp1 + 1); if (sp1 == std::string::npos || sp2 == std::string::npos) return;
+    const std::string method = head.substr(0, sp1); std::string path = head.substr(sp1 + 1, sp2 - sp1 - 1), query; if (auto q = path.find('?'); q != std::string::npos) { query = path.substr(q + 1); path.resize(q); }
+    std::string lower = head; for (auto& c : lower) c = (char)tolower((unsigned char)c);
+    auto header = [&](const std::string& k) { const size_t p = lower.find("\n" + k + ":"); if (p == std::string::npos) return std::string(); size_t b = p + k.size() + 2, e = head.find('\r', b); std::string v = head.substr(b, e == std::string::npos ? std::string::npos : e - b); while (!v.empty() && v[0] == ' ') v.erase(0, 1); return v; };
+    size_t clen = 0; { const std::string c = header("content-length"); if (!c.empty()) clen = strtoul(c.c_str(), nullptr, 10); }
+    if (clen > o_.max_body) return void(reply(fd, 413, "too large"));
+    net::set_timeout(fd, 120000); while (body.size() < clen) { ssize_t n = sock::recv(fd, tmp, sizeof tmp, 0); if (n <= 0) return; body.append(tmp, (size_t)n); }
+    // the page and the core need no code (the page asks the visitor's code from the link); everything that touches the model does
+    if (method == "GET" && (path == "/" || path == "/helper")) { const std::string p = file(o_.dir + "/helper.html"); return void(p.empty() ? reply(fd, 404, "the page (web/helper.html) is not here: --web-dir DIR") : reply(fd, 200, p, "text/html; charset=utf-8")); }
+    if (method == "GET" && path == "/helper.wasm") { const std::string w = file(o_.dir + "/helper.wasm"); return void(w.empty() ? reply(fd, 404, "web/helper.wasm is not here") : reply(fd, 200, w, "application/wasm")); }
+    std::string code = header("x-code"); if (code.empty()) { const size_t p = query.find("code="); if (p != std::string::npos) { code = query.substr(p + 5); code = code.substr(0, code.find('&')); } }
+    if (!o_.code.empty() && code != o_.code) return void(reply(fd, 403, "this helper page needs its code (open the link you were given)"));
+    std::string out; const std::string who = "web:" + peer;
+    if (path == "/h/hello") { const std::string r = h_.handle("ISLAND HELLO web-" + peer, "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
+    if (path == "/h/pull") { const std::string r = h_.handle("ISLAND PULL", "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
+    if (path == "/h/text") { const std::string& t = o_.text; if (t.empty()) return void(reply(fd, 404, "this coordinator has no training text for visitors (--web-data)")); size_t n = std::min(t.size(), o_.text_bytes), off = t.size() > n ? (size_t)(now_s() * 1000) % (t.size() - n + 1) : 0; return void(reply(fd, 200, t.substr(off, n))); }
+    if (path == "/h/push" && method == "POST") {
+      { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); auto it = last_push_.find(peer); if (it != last_push_.end() && t - it->second < o_.min_push_gap_s) return void(reply(fd, 429, "ERR too fast: wait a moment")); last_push_[peer] = t; if (last_push_.size() > 5000) last_push_.clear(); }
+      const std::string base = header("x-base"), fmt = header("x-fmt"), tok = header("x-tokens"); if (fmt != "q8" && fmt != "f32") return void(reply(fd, 200, "ERR format: q8 or f32"));
+      double norm = 0; if (!plausible(body, fmt == "q8", norm)) { o_.log("an update from " + peer + " was refused: not a number, or far out of line with the others (size " + std::to_string(norm) + ")"); return void(reply(fd, 200, "ERR refused: the update looks wrong")); }
+      const std::string r = h_.handle("ISLAND PUSH " + std::to_string(atol(base.c_str())) + " " + fmt + " " + std::to_string(atof(tok.c_str())), body, who, out);
+      if (r.rfind("OK", 0) == 0) { std::lock_guard<std::mutex> lk(mu_); norms_.push_back(norm); if (norms_.size() > 40) norms_.erase(norms_.begin()); }
+      return void(reply(fd, 200, clean(r)));
+    }
+    reply(fd, 404, "not found");
+  }
+  // The update must decode, hold only finite numbers, and not be o_.outlier_x times larger than the median of the recent accepted ones.
+  bool plausible(const std::string& payload, bool q8, double& norm) {
+    Tensors d; if (!decode_delta(h_.config(), payload, q8, d)) return false; double s = 0; for (auto& kv : d) for (float x : kv.second) { if (!std::isfinite(x)) return false; s += (double)x * x; } norm = std::sqrt(s);
+    std::lock_guard<std::mutex> lk(mu_); if (norms_.size() >= 5) { auto v = norms_; std::sort(v.begin(), v.end()); const double med = v[v.size() / 2]; if (med > 0 && norm > o_.outlier_x * med) return false; } return true;
+  }
+};
+
+}  // namespace swarm::islands

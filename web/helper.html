@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>synczero helper</title>
+<style>
+:root{--bg:#f6f5f1;--fg:#1d1f21;--mut:#6b6f76;--card:#fff;--line:#dcdad2;--acc:#1f6f5c;--accfg:#fff;--bad:#b3261e}
+@media (prefers-color-scheme:dark){:root{--bg:#15171a;--fg:#e8e8e3;--mut:#9a9ea6;--card:#1f2226;--line:#33373d;--acc:#4cc2a4;--accfg:#08231c;--bad:#ff8a80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 32px max(16px,env(safe-area-inset-left))}
+main{max-width:560px;margin:0 auto;display:grid;gap:14px}h1{font-size:1.4rem;margin:8px 0 0}p{margin:0}.mut{color:var(--mut);font-size:.9rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
+button{font:inherit;border:0;border-radius:10px;padding:14px 18px;background:var(--acc);color:var(--accfg);font-weight:600;width:100%}button.stop{background:var(--bad);color:#fff}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.k{font-size:.78rem;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}.v{font-size:1.4rem;font-variant-numeric:tabular-nums}
+pre{margin:0;max-height:220px;overflow:auto;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+label{display:flex;justify-content:space-between;gap:10px;align-items:center}input{font:inherit;width:6em;padding:6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+</style></head><body><main>
+<h1>synczero helper</h1>
+<p class="mut">This page lends your device's processor to the training of a shared language model. Nothing is installed; closing the page stops it.</p>
+<div class="card"><button id="go">Start helping</button><p class="mut" id="state" style="margin-top:10px">Not started.</p></div>
+<div class="card grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
+<div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div>
+<div class="card"><p class="mut" style="margin-bottom:8px">For a phone: keep this page open and in front, the screen on, on the charger and on Wi-Fi (a round downloads the model and uploads a small update). A locked screen pauses the training. The screen is held awake where the browser allows it (needs https).</p>
+<label>Training steps per round <input id="steps" type="number" min="1" max="200" value="10"></label></div>
+<div class="card"><pre id="log"></pre></div>
+</main>
+<script>
+const WORKER = `
+let ex, stopped = false;
+const wasi = { wasi_snapshot_preview1: {
+  environ_get: () => 0,
+  environ_sizes_get: (a, b) => { const v = new DataView(ex.memory.buffer); v.setUint32(a, 0, true); v.setUint32(b, 0, true); return 0; },
+  clock_time_get: (id, prec, out) => { new DataView(ex.memory.buffer).setBigUint64(out, BigInt(Math.round((id === 0 ? Date.now() * 1e6 : performance.now() * 1e6))), true); return 0; },
+  fd_close: () => 0, fd_prestat_get: () => 8, fd_prestat_dir_name: () => 8, fd_seek: () => 70,
+  fd_write: (fd, iov, n, out) => { const v = new DataView(ex.memory.buffer); let t = 0; for (let i = 0; i < n; i++) t += v.getUint32(iov + i * 8 + 4, true); v.setUint32(out, t, true); return 0; },
+  proc_exit: c => { throw new Error('the core exited (' + c + ')'); }, sched_yield: () => 0 } };
+const say = m => postMessage({ t: 'log', msg: m });
+function cstr(p) { const b = new Uint8Array(ex.memory.buffer); let e = p; while (b[e]) e++; return new TextDecoder().decode(b.subarray(p, e)); }
+function put(bytes) { const p = ex.hc_buffer(bytes.length); new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes); }
+async function call(url, opt) { const r = await fetch(url, opt); const line = r.headers.get('X-Line') || ''; if (r.status === 403) throw new Error(await r.text()); return { r, line, body: new Uint8Array(await r.arrayBuffer()) }; }
+onmessage = async e => { const m = e.data; try { await run(m); } catch (err) { postMessage({ t: 'fatal', msg: String(err && err.message || err) }); } };
+async function run(m) {
+  const q = m.code ? '?code=' + encodeURIComponent(m.code) : '', b = m.base;
+  say('loading the training core...'); const wasm = await (await fetch(b + '/helper.wasm' + q)).arrayBuffer();
+  const inst = await WebAssembly.instantiate(wasm, wasi); ex = inst.instance.exports; if (ex._initialize) ex._initialize();
+  say('joining...'); const h = await call(b + '/h/hello' + q, { method: 'POST' }); if (!h.line.startsWith('OK')) throw new Error('the coordinator said: ' + h.line);
+  const f = h.line.split(' '); const shape = f.slice(1, 7).join(' '), ctx = +f[5];
+  say('model: ' + shape + ' (vocab d layers heads ctx ff)'); const tx = await call(b + '/h/text' + q); if (tx.r.status !== 200) throw new Error(new TextDecoder().decode(tx.body));
+  const enc = new TextEncoder(), sh = enc.encode(shape), id = enc.encode('web-' + Math.random().toString(36).slice(2, 8)), all = new Uint8Array(sh.length + h.body.length + tx.body.length + id.length);
+  all.set(sh, 0); all.set(h.body, sh.length); all.set(tx.body, sh.length + h.body.length); all.set(id, sh.length + h.body.length + tx.body.length); put(all);
+  if (ex.hc_init(sh.length, h.body.length, tx.body.length, id.length) !== 0) throw new Error('init: ' + cstr(ex.hc_error())); say('ready; training on ' + (tx.body.length >> 10) + ' KB of text');
+  for (let n = 1; ; n++) {
+    const t0 = performance.now(); const p = await call(b + '/h/pull' + q, { method: 'POST' }); if (!p.line.startsWith('OK')) { say('waiting: ' + p.line); await new Promise(r => setTimeout(r, 5000)); n--; continue; }
+    const ver = parseInt(p.line.slice(3)); put(p.body); if (ex.hc_set_weights(p.body.length) !== 0) throw new Error('weights: ' + cstr(ex.hc_error()));
+    const loss = ex.hc_train(m.steps, m.batch, m.lr); if (Number.isNaN(loss)) throw new Error('training: ' + cstr(ex.hc_error()));
+    const len = ex.hc_delta(1); if (len < 0) throw new Error('delta: ' + cstr(ex.hc_error())); const d = new Uint8Array(ex.memory.buffer, ex.hc_out(), len).slice();
+    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'q8', 'X-Tokens': String(m.steps * m.batch * ctx) }, body: d }); const ans = new TextDecoder().decode(r.body);
+    if (ans.startsWith('ERR too fast')) { await new Promise(r => setTimeout(r, 3000)); continue; }
+    if (ans.startsWith('ERR stale')) { say('round ' + n + ' was too old (others were faster); pulling the newest'); continue; }
+    if (!ans.startsWith('OK')) { say('round ' + n + ': ' + ans); await new Promise(r => setTimeout(r, 3000)); continue; }
+    postMessage({ t: 'round', n, loss, ms: performance.now() - t0, ans });
+  }
+}`;
+const $ = id => document.getElementById(id); let worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
+const code = new URLSearchParams(location.search).get('code') || '';
+function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent.slice(0, 4000); }
+function fmt(s) { s = Math.floor(s); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + s % 60 + 's' : Math.floor(s / 3600) + 'h ' + Math.floor(s % 3600 / 60) + 'm'; }
+async function keepAwake() { try { if (navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); log('screen kept awake'); } else log('this browser/page cannot keep the screen awake (needs https): keep the screen on yourself'); } catch (e) { log('screen wake lock refused: ' + e.message); } }
+document.addEventListener('visibilitychange', () => { if (worker && document.visibilityState === 'visible') keepAwake(); else if (worker) log('the page is hidden: the browser may pause the training'); });
+function stop(msg) { if (worker) { worker.terminate(); worker = null; } clearInterval(tick); if (wake) { try { wake.release(); } catch (e) {} wake = null; } $('go').textContent = 'Start helping'; $('go').className = ''; $('state').textContent = msg || 'Stopped.'; }
+$('go').onclick = () => {
+  if (worker) return stop('Stopped. Thank you!');
+  const blob = new Blob([WORKER], { type: 'text/javascript' }); worker = new Worker(URL.createObjectURL(blob)); rounds = 0; $('rounds').textContent = 0; t0 = Date.now();
+  worker.onmessage = e => { const m = e.data; if (m.t === 'log') log(m.msg); else if (m.t === 'fatal') { log('STOPPED: ' + m.msg); stop('Stopped: ' + m.msg); } else if (m.t === 'round') { rounds = m.n; $('rounds').textContent = m.n; $('loss').textContent = m.loss.toFixed(3); $('ms').textContent = (m.ms / 1000).toFixed(1) + 's'; $('state').textContent = 'Helping. Last answer: ' + m.ans; log('round ' + m.n + ': loss ' + m.loss.toFixed(3) + ' -> ' + m.ans); } };
+  worker.onerror = e => { log('error: ' + e.message); stop('Stopped: ' + e.message); };
+  worker.postMessage({ base: location.origin, code, steps: Math.max(1, Math.min(200, +$('steps').value || 10)), batch: 4, lr: 3e-3 });
+  $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
+};
+</script></body></html>

@@ -1,0 +1,81 @@
+// What an island needs that has nothing to do with networks: the codecs for the model's weights and for the CHANGE of the weights (the pseudo-gradient), the outer step that applies it, and IslandCore - the local training
+// of one island. Used by `synczero island` / the coordinator (src/islands.hpp) and by the browser's WebAssembly module (web/helper_core.cpp), which has no sockets: so nothing here may include net.hpp.
+#pragma once
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+#include "bpe.hpp"
+#include "model.hpp"
+#include "train.hpp"
+
+namespace swarm::islands {
+using Getter = std::function<float*(const std::string&)>;
+using CGetter = std::function<const float*(const std::string&)>;
+using Tensors = std::map<std::string, std::vector<float>>;
+
+inline std::string pack_weights(const Config& c, const CGetter& get) { std::string o; for (auto& s : model_specs(c)) o.append((const char*)get(s.name), spec_numel(s) * 4); return o; }
+inline bool unpack_weights(const Config& c, const std::string& pl, const Getter& dst) {
+  size_t total = 0; for (auto& s : model_specs(c)) total += spec_numel(s) * 4; if (pl.size() != total) return false;
+  size_t off = 0; for (auto& s : model_specs(c)) { memcpy(dst(s.name), pl.data() + off, spec_numel(s) * 4); off += spec_numel(s) * 4; } return true;
+}
+// base - theta, per tensor: raw float32, or int8 with one float scale per tensor (scale = max|d| / 127, rounded half away from zero).
+inline std::string encode_delta(const Config& c, const CGetter& base, const CGetter& theta, bool q8) {
+  std::string o;
+  for (auto& s : model_specs(c)) {
+    const size_t n = spec_numel(s); const float *b = base(s.name), *t = theta(s.name); std::vector<float> d(n); float mx = 0; for (size_t i = 0; i < n; i++) { d[i] = b[i] - t[i]; mx = std::max(mx, std::fabs(d[i])); }
+    if (!q8) { o.append((const char*)d.data(), n * 4); continue; }
+    const float sc = mx / 127.f; o.append((const char*)&sc, 4);
+    for (size_t i = 0; i < n; i++) { int v = sc > 0 ? (int)std::lround(d[i] / sc) : 0; v = std::max(-127, std::min(127, v)); o.push_back((char)(int8_t)v); }
+  }
+  return o;
+}
+inline bool decode_delta(const Config& c, const std::string& pl, bool q8, Tensors& out) {
+  size_t off = 0; out.clear();
+  for (auto& s : model_specs(c)) {
+    const size_t n = spec_numel(s); auto& d = out[s.name]; d.resize(n);
+    if (!q8) { if (off + n * 4 > pl.size()) return false; memcpy(d.data(), pl.data() + off, n * 4); off += n * 4; continue; }
+    if (off + 4 + n > pl.size()) return false; float sc; memcpy(&sc, pl.data() + off, 4); off += 4; for (size_t i = 0; i < n; i++) d[i] = sc * (float)(int8_t)pl[off + i]; off += n;
+  }
+  return off == pl.size();
+}
+// The OUTER step on one tensor (or any slice of the model: it is element-wise): Nesterov momentum SGD on the weighted pseudo-gradient d. `v` is the momentum, carried from arrival to arrival. ONE function for the coordinator and
+// for whoever applies the step shard by shard, so that the two cannot differ by a bit.
+inline void outer_apply(float* w, float* v, const float* d, size_t n, float scale, float lr, float mom) {
+  for (size_t i = 0; i < n; i++) { const float x = d[i] * scale; v[i] = mom * v[i] + x; w[i] -= lr * (x + mom * v[i]); }
+}
+inline float stale_weight(long stale, float alpha) { return alpha > 0 && stale > 0 ? (float)std::pow(1.0 + (double)stale, -(double)alpha) : 1.f; }
+
+// The training an island does, without any networking: the weights it was given, the text it trains on, Adam's state that lives on between rounds. `synczero island` (below) and the browser's WebAssembly module
+// (web/helper_core.cpp) are two skins on this one class, so they compute the same bits.
+class IslandCore {
+ public:
+  Config c; std::unique_ptr<bpe::Tokenizer> tk; std::string data; size_t ntr = 0; long local = 0;
+  // the shape of the model (the reply of HELLO: "vocab d layers heads ctx ff"), the tokenizer text ("" = byte-level), the text to train on, this island's name (it seeds the batches)
+  bool init(const std::string& shape_line, const std::string& tokenizer_text, const std::string& text, const std::string& id, std::string& err) {
+    { std::istringstream is(shape_line); is >> c.vocab >> c.d >> c.layers >> c.heads >> c.ctx >> FfTok{c}; if (!is) { err = "cannot read the model's shape"; return false; } }
+    if (!tokenizer_text.empty()) { tk = std::make_unique<bpe::Tokenizer>(); if (!bpe::Tokenizer::parse(tokenizer_text, *tk)) { err = "the swarm's tokenizer cannot be read"; return false; } }
+    data = text; if (data.size() < (size_t)c.ctx * 4 + 64) { err = "too little text to train on"; return false; }
+    ntr = data.size() * 9 / 10; for (auto& sp : model_specs(c)) { store_[sp.name].assign(spec_numel(sp), 0.f); base_[sp.name].assign(spec_numel(sp), 0.f); }
+    m_ = std::make_unique<Model>(c, [this](const std::string& n) { return store_.at(n).data(); });
+    seed_ = 1469598103934665603ull; for (char ch : id) { seed_ ^= (unsigned char)ch; seed_ *= 1099511628211ull; } seed_ %= 1000000007ull; return true;
+  }
+  bool set_weights(const std::string& payload) { if (!unpack_weights(c, payload, [this](const std::string& n) { return store_.at(n).data(); })) return false; for (auto& [n, v] : store_) base_[n] = v; return true; }
+  float train(int steps, int batch, float lr) {   // `steps` local steps from the weights set last; returns the last loss
+    float loss = 0;
+    for (int k = 0; k < steps; k++) {
+      m_->zero_grads(); const auto b = tk ? sample_batch_tokens(*tk, data, ntr, c.ctx, batch, seed_, (int)local) : sample_batch(data, ntr, c.ctx, batch, seed_, (int)local); loss = (float)m_->fwd_bwd_groups(b, c.ctx, 1) / batch;
+      m_->adam_step(lr_at((int)local + 1, 0, lr)); local++;
+    }
+    return loss;
+  }
+  std::string delta(bool q8) const { return encode_delta(c, [this](const std::string& n) { return (const float*)base_.at(n).data(); }, [this](const std::string& n) { return (const float*)store_.at(n).data(); }, q8); }
+ private:
+  Tensors store_, base_; std::unique_ptr<Model> m_; uint64_t seed_ = 0;
+};
+
+}  // namespace swarm::islands
