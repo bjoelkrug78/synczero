@@ -98,7 +98,7 @@ inline bool private_address(const std::string& ip) {
 inline bool api_public_ok(const std::string& ip, const std::string& method, std::string path) {
   if (private_address(ip)) return true; const char* e = getenv("SYNCZERO_API_PUBLIC"); if (e && std::string(e) == "open") return true;
   const size_t q = path.find('?'); if (q != std::string::npos) path.resize(q);
-  if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest";
+  if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest" || path == "/data/expertmap";
   if (method == "POST") return path == "/data/holders" || path.rfind("/admin/", 0) == 0;
   return false;
 }

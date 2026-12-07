@@ -20,6 +20,7 @@
 #include "islands.hpp"
 #include "webdoor.hpp"
 #include "aggregator.hpp"
+#include "expert_profile.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -890,6 +891,39 @@ static int cmd_int8_gate() {
     std::filesystem::remove_all(dir); return 0;
   } catch (std::exception& e) { fprintf(stderr, "int8 gate: %s\n", e.what()); return 1; }
 }
+// synczero experts profile [--master HOST:PORT] [--owner-key FILE] [--windows 60] [--chunks 200] [--chunk-windows 2] [--top 8] [--post]: what is each expert expert in (docs/EXPERTS.md). Pulls the swarm's model and runs windows of its corpus through it
+// (forward only), counting what the router does. Prints, per expert, its share of the load and the tokens it is the favourite for; per chunk of the corpus the expert it goes to most. --post tells the leader (the dashboard shows
+// it, and the islands that train an expert get the chunks that go to it).
+static int cmd_experts_profile() {
+  const std::string http = resolve_http(opt("--master", "")), dir = opt("--dir", auth::home_dir() + "/.synczero/expertprofile"); const int cw = std::max(1, (int)optd("--chunk-windows", 2)), maxchunks = std::max(1, (int)optd("--chunks", 200)), top = std::max(1, (int)optd("--top", 8));
+  try {
+    std::filesystem::remove_all(dir); if (cmd_pull(dir, http) != 0) return 1; const long version = g_pulled_version; Cluster cl; cl.open(dir); auto tk = load_tokenizer(tokenizer_file(dir)); Model m(cl.cfg, cl.resolver());
+    if (!cl.cfg.moe()) { fprintf(stderr, "this swarm's model has no experts (grow it with: ctl grow --experts N)\n"); return 1; }
+    const int T = cl.cfg.ctx, E = cl.cfg.experts; const size_t span = tk ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;
+    Json mf = Json::parse(http_call(http, "GET", "/data/manifest")); std::vector<data::Shard> v;
+    for (auto& e : mf.get("shards").a) { if (e.a.size() < 3) continue; data::Shard d; d.name = e.a[0].s; d.size = (size_t)e.a[1].num(); d.hash = e.a[2].s; if (data::valid_name(d.name) && d.size >= span + 8) v.push_back(d); }
+    if (v.empty()) { fprintf(stderr, "no corpus chunks to look at (synczero data add FILE)\n"); return 1; }
+    std::vector<data::Shard> pick; for (int i = 0; i < maxchunks && i < (int)v.size(); i++) pick.push_back(v[(size_t)i * v.size() / std::min((size_t)maxchunks, v.size())]);
+    Json hreq = Json::object(), names = Json::array(); for (auto& d : pick) names.push(d.name); hreq.set("names", names); Json hj = Json::parse(http_call(http, "POST", "/data/holders", hreq.dump()));
+    std::mt19937_64 rng(12345); ExpertProfile gp; gp.init(E, cl.cfg.topk); Json chunks = Json::object(); std::vector<int> s(T + 1); int nch = 0;
+    for (auto& d : pick) {
+      ExpertProfile cp; cp.init(E, cl.cfg.topk); data::Segment sg; sg.shard = d.name; for (auto& h : hj.get(d.name).a) sg.holders.push_back(h.s); if (sg.holders.empty()) continue;
+      for (int k = 0; k < cw; k++) {
+        sg.off = (size_t)(rng() % (d.size - span)); sg.len = span; std::string part, err; if (!data::fetch_segment(sg, nullptr, part, err)) break;
+        if (tk) { bpe::window_tokens(*tk, std::string_view(part), false, (size_t)T + 1, s); } else for (int i = 0; i <= T; i++) s[i] = (unsigned char)part[i];
+        cp.add_window(m, s.data(), T);
+      }
+      if (cp.total <= 0) continue; nch++; double sh = 0; const int b = best_expert(cp.shares(), &sh); chunks.set(d.name, Json::array().push((double)b).push(std::round(sh * 1000) / 1000));
+      for (int e = 0; e < E; e++) gp.slots[e] += cp.slots[e]; gp.total += cp.total; for (auto& [t, c] : cp.tok) { auto& g = gp.tok[t]; if (g.empty()) g.assign(E, 0.0); for (int e = 0; e < E; e++) g[e] += c[e]; }
+    }
+    auto show = [&](int id) { std::string o = tk && id < (int)tk->bytes_of.size() ? tk->token_bytes(id) : std::string(1, (char)id); std::string r; for (unsigned char ch : o) { if (ch == '\n') r += "\\n"; else if (ch == ' ') r += "_"; else if (ch < 32 || ch > 126) r += "."; else r += (char)ch; } return r; };
+    Json ex = Json::array(); const auto sh = gp.shares(); printf("expert profile of version %ld: %d chunks, %.0f token slots, balance %.2f (1.0 = even)\n", version, nch, gp.total, gp.balance());
+    for (int e = 0; e < E; e++) { Json tops = Json::array(); std::string line; for (auto& f : gp.favourites(e, top, 4)) { tops.push(show(f.first)); line += " " + show(f.first); }
+      ex.push(Json::object().set("id", (double)e).set("share", std::round(sh[e] * 10000) / 10000).set("top", tops)); printf("  expert %d  %5.1f%%  favourite tokens:%s\n", e, 100 * sh[e], line.c_str()); }
+    if (has_flag("--post")) { Json body = Json::object().set("version", (double)version).set("at", (double)auth::unix_now()).set("balance", gp.balance()).set("experts", ex).set("chunks", chunks); const Json r = Json::parse(auth::admin_call(http, "/admin/expertmap", body.dump())); printf("posted to the leader: %s\n", r.dump().c_str()); }
+    std::filesystem::remove_all(dir); return 0;
+  } catch (std::exception& e) { fprintf(stderr, "experts profile: %s\n", e.what()); return 1; }
+}
 static int cmd_probe() {
   const std::string file = A.size() > 1 && A[1].rfind("--", 0) != 0 ? A[1] : ""; if (file.empty()) { fprintf(stderr, "usage: synczero probe FILE.jsonl [--node HOST:PORT] [--log FILE] [--quiet]\n"); return 2; }
   std::ifstream in(file); if (!in) { fprintf(stderr, "cannot read %s\n", file.c_str()); return 1; } const std::string addr = resolve_api(); const bool quiet = has_flag("--quiet");
@@ -1341,6 +1375,7 @@ int main(int argc, char** argv) {
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "tokenizer") return cmd_tokenizer();
     if (A[0] == "int8" && A.size() > 1 && A[1] == "gate") return cmd_int8_gate();
+    if (A[0] == "experts" && A.size() > 1 && A[1] == "profile") return cmd_experts_profile();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "replay") return cmd_islands_replay();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "aggregate") return cmd_islands_aggregate();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "serve") return cmd_islands_serve();   // training over slow links (experimental)

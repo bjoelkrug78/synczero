@@ -179,6 +179,8 @@ inline float g_moe_aux = 0.01f;   // weight of the load-balancing term (Switch T
 // How many token slots every expert of every block has taken since this program started (training and serving): what the owner looks at to see whether the router keeps the experts balanced (`ctl experts`).
 struct MoeStats { std::mutex mu; std::map<int, std::vector<uint64_t>> slots; };
 inline MoeStats& moe_stats() { static MoeStats s; return s; }
+// A tap on the router (the expert profile, src/expert_profile.hpp): called with the block, the number of rows and the routing of them after every router decision. Null (the normal case): nothing happens.
+inline std::function<void(int layer, int rows, const std::vector<int>& idx, int topk)>*& moe_tap() { static std::function<void(int, int, const std::vector<int>&, int)>* t = nullptr; return t; }
 // What the backward pass needs from the forward pass of the experts of one block (one sequence). Rows of the block's input are routed; each expert computes the rows that chose it, as ONE matrix product.
 struct MoeAct { std::vector<float> logits, gate; std::vector<int> idx, pos; std::vector<std::vector<int>> rows, eslot; std::vector<std::vector<float>> X, h1, h3, a, Y, egate; };
 struct LayerAct { std::vector<float> xin, xn1, r1, qkv, pr, o, x1, xn2, r2, h1, a, h3; MoeAct moe; };   // h3: arch 1 only (the up projection)
@@ -197,6 +199,7 @@ inline void moe_front(const Config& c, const LayerW& w, const float* xn2, int R,
   m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
   for (int r = 0; r < R; r++) moe_route(&m.logits[(size_t)r * E], E, K, &m.idx[(size_t)r * K], &m.gate[(size_t)r * K]);
   moe_rows_from(c, R, m);
+  if (moe_tap()) (*moe_tap())(w.layer, R, m.idx, K);
   { MoeStats& st = moe_stats(); std::lock_guard<std::mutex> lk(st.mu); auto& v = st.slots[w.layer]; if ((int)v.size() < E) v.resize(E, 0); for (int e = 0; e < E; e++) v[e] += m.rows[e].size(); }
 }
 // Experts [e0, e1) compute the rows that chose them (ONE matrix product each) and add gate * output into out [R][d] - in ascending expert order, so a row's sum is one fixed chain whatever the experts are split

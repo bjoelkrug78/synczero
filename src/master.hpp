@@ -209,6 +209,7 @@ class Master {
   bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
   static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
   // THE INT8 QUALITY GATE (docs/DAYNIGHT.md): with the gate on, an int8 copy is served only for a version whose int8 copy was measured against its float32 original and approved (synczero int8 gate); until one is, the last approved one - or float32 - answers.
+  std::string expertmap_; Json expert_summary_;   // what each expert is expert in (synczero experts profile --post): the whole map (which chunks go to which expert) and a short summary for the status
   bool gate_on_ = false; std::set<long> gate_ok_; struct GateRes { long version = -1; bool ok = false; double f32 = 0, q8 = 0, gap = 0; long long at = 0; } gate_res_;
   long long f_ver_ = -1, f_at_ = 0, q_ver_ = -1, q_at_ = 0; long best_f_ = -1, best_q_ = -1; std::map<long long, long long> vt_f_, vt_q_;   // step -> the time (seconds since 1970) that version was first seen: the VERSION NUMBER people see is that time
     // the float32 model's published version and the int8 copy's, each with the time (seconds since 1970, 64 bits: a plain long is 32 bits on Windows) it first appeared here
@@ -723,6 +724,15 @@ class Master {
     Json a = Json::array(); for (long v : gate_ok_) a.push((double)v);
     return Json::object().set("ok", true).set("on", gate_on_).set("approved", a);
   }
+  Json set_expertmap(const std::string& body, int& code) {
+    if (body.size() > (8u << 20)) { code = 413; return Json::object().set("ok", false).set("message", "the expert map is larger than 8 MB"); }
+    Json j; try { j = Json::parse(body); } catch (std::exception& e) { code = 400; return Json::object().set("ok", false).set("message", e.what()); }
+    if (j.get("experts").a.empty()) { code = 400; return Json::object().set("ok", false).set("message", "no experts in the map"); }
+    std::lock_guard<std::mutex> lk(mu_); expertmap_ = body; expert_summary_ = Json::object().set("at", (double)unix_s()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size());
+    { std::ofstream f(dir_ + "/expertmap.json.tmp"); f << body; } os::rename(dir_ + "/expertmap.json.tmp", dir_ + "/expertmap.json"); log("EXPERT MAP: %zu experts, %zu chunks assigned (balance %.2f)", j.get("experts").a.size(), j.get("chunks").o.size(), j.get("balance").num());
+    return Json::object().set("ok", true).set("experts", (double)j.get("experts").a.size()).set("chunks", (double)j.get("chunks").o.size());
+  }
+  std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
   // How the experts are loaded: the token slots every expert took (training and serving, since the nodes started), summed over the nodes; share = its part of the block's slots; balance = the busiest expert's share times
@@ -1328,7 +1338,7 @@ class Master {
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("experts", cfg.experts).set("topk", cfg.topk).set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
-    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("int8_gate", Json::object().set("on", gate_on_).set("version", (double)gate_res_.version).set("ok", gate_res_.ok).set("f32_bpb", gate_res_.f32).set("int8_bpb", gate_res_.q8).set("gap", gate_res_.gap).set("at", (double)gate_res_.at)).set("int8", int8_).set("training", training_.load());
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("experts_profile", expert_summary_).set("int8_gate", Json::object().set("on", gate_on_).set("version", (double)gate_res_.version).set("ok", gate_res_.ok).set("f32_bpb", gate_res_.f32).set("int8_bpb", gate_res_.q8).set("gap", gate_res_.gap).set("at", (double)gate_res_.at)).set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, epoch_); if (!ok) pipe.set("error", err);
       for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }
@@ -1433,6 +1443,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
     if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
+    if (method == "GET" && path == "/data/expertmap") { out = m_.expertmap(); return true; }
     if (method == "POST" && path == "/admin/update") { try { int cd = 200; out = m_.admin_update(body, cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/update") { out = m_.update_package(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"no release in this swarm\"}"; return true; }
     if (method == "GET" && path == "/tokenizer") { out = m_.tokenizer_file(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"this swarm has no tokenizer: its model is byte-level\"}"; return true; }
@@ -1448,6 +1459,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/int8gate") { try { int c2 = 200; Json r = m_.set_gate(Json::parse(body), c2); code = c2; out = r.dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/expertmap") { int c2 = 200; Json r = m_.set_expertmap(body, c2); code = c2; out = r.dump(); return true; }
     if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/experts") { out = m_.experts_load().dump(); return true; }
     if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
