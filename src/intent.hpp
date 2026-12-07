@@ -25,6 +25,7 @@ inline bool valid(const std::string& args, std::string& why) {
   for (size_t i = 0; i < t.size(); i++) {
     if (bare().count(t[i])) continue;
     if (valued().count(t[i])) {
+      if (t[i] == "--dp" && i + 1 < t.size() && t[i + 1] == "auto") { i++; continue; }   // --dp auto: as many complete copies of the model as there are
       if (i + 1 >= t.size() || t[i + 1].find_first_not_of("0123456789.eE+-") != std::string::npos) { why = t[i] + " needs a number"; return false; }
       i++; continue;
     }

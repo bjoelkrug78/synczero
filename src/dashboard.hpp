@@ -78,7 +78,7 @@ function render(s){
   var m=s.master||{},n=s.network||{},p=s.perf||{};
   $('title').textContent='synczero'+(m.name?' · '+m.name:'');
   var h=$('health');h.textContent=(s.maintenance?'MAINTENANCE':(s.health||'?'));h.className='badge '+(s.maintenance?'yellow':(s.health||''));
-  $('sub').textContent='replication R='+s.replication+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes)+(n.nodes_listed&&n.nodes_listed<n.nodes_total?' · listing '+n.nodes_listed+' of '+n.nodes_total+' nodes':'');
+  $('sub').textContent='replication R='+s.replication+(s.replication_auto?' (auto: '+(s.replication_now||s.replication)+' cop'+((s.replication_now||s.replication)==1?'y':'ies')+' now, up to '+s.replication_auto_max+' nodes)':'')+' · master '+(m.address||'?')+' · up '+dur(m.uptime_s)+' · rss '+hs(m.rss_bytes)+(n.nodes_listed&&n.nodes_listed<n.nodes_total?' · listing '+n.nodes_listed+' of '+n.nodes_total+' nodes':'');
   var c=$('cards');c.textContent='';
   var md=s.model||{},tt=s.totals||{},au=s.audit||{},nowT=Date.now(),trRate=0;
   if(prevT&&tt.trained_tokens>=prevT.v&&nowT>prevT.t)trRate=(tt.trained_tokens-prevT.v)/((nowT-prevT.t)/1000);prevT={t:nowT,v:tt.trained_tokens||0};

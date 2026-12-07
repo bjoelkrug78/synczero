@@ -39,14 +39,14 @@ struct DTrainOpts {
   std::string master = "127.0.0.1:" + std::to_string(net::default_http_port()), data;   // data: the corpus on THIS machine (a file, or a directory of files); empty: the corpus that lives in the swarm (synczero data add)
   int steps = 100, batch = 8, retries = 6, log_every = 1, stop_after = 0;   // stop_after: pause after this step (the schedule still covers `steps`); run again to continue
   float lr = 3e-3f, wd = 0.1f, clip = 1.f, b1 = 0.9f, b2 = 0.95f; uint64_t seed = 42;
-  int dp = 1;   // data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
+  int dp = 1;   // 0 = auto (as many as there are complete copies, see plan()); data parallelism: the batch is cut into this many groups of sequences, each computed over its OWN replicas of every shard (needs replication >= dp); their gradients are added in group order
   int microbatches = 1;   // the batch is cut into this many groups of sequences that flow through the hops one behind the other (0 = one per hop); the result does not depend on it
   bool chain = true;   // the workers hand activations to each other (TCHAIN); false: every activation goes through this process (the relay)
   int reattach_s = 300;   // when the leader changes (or the master is gone), wait this long for the swarm's new leader and carry on instead of stopping
   bool constant_lr = false;   // a warm-up and then a constant learning rate instead of a cosine decay over --steps (a run of --steps 0 always does)
   int rescan_s = 60;          // a standing run (--steps 0) looks for new or changed corpus files this often (checked when a snapshot is published); 0 = never
   bool grow = false; int grow_max_layers = 0, grow_every = 500; double grow_free = 0.35, grow_gain = 0.01;   // a standing run grows the model by a block when the swarm has room AND the current size has had its say: at a publish, if grow_every steps passed since the last growth, the loss over the last grow_every steps improved by less than grow_gain (1%) against the grow_every steps before, the model has fewer than grow_max_layers layers (0 = no limit) and at least grow_free of the disks' quota would still be free afterwards
-  int repair_every_s = 300;   // a standing run opens a REPAIR WINDOW at a publish when the leader has copies to make or drop (a node joined, one left, an always-on node needs its copy): at most this often (0 = never)
+  int repair_every_s = 120;   // a standing run opens a REPAIR WINDOW at a publish when the leader has copies to make or drop (a node joined, one left, an always-on node needs its copy): at most this often (0 = never)
   bool yield = true;   // a standing run gives way to the swarm's users: while requests are served it takes only the share of the time the owner's policy reserves for training (--no-yield: always full speed)
   std::string trainer;   // this run's name: the leader lets ONE trainer train the model at a time (the swarm's own trainer is `auto-<node>`)
   bool ram = true; int snapshot_every = 100;   // keep the working state in the workers' RAM (no per-step disk writes), snapshot to disk every N steps; false: every step goes to disk
@@ -112,7 +112,7 @@ class DistTrainer {
           const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
           double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load(), (long)o_.batch * T);
-          pace(step_s);
+          pace(step_s); if (o_.dp == 0 && !o_.outer) dp_note(dp_used_, (double)o_.batch * T / std::max(1e-6, step_s));
           if (!o_.outer && (step % o_.log_every == 0 || step == (int)base + 1 || step == last)) {
             printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
           }
@@ -195,6 +195,23 @@ class DistTrainer {
   static inline std::atomic<bool> g_active{false};   // a run is going on (before it starts a stop signal simply ends the process)
   static inline std::atomic<bool> g_stop{false};   // a standing run is ended by SIGINT / SIGTERM: it finishes the step in progress and ends with a final snapshot (a second signal ends it at once)
   int lr_steps() const { return (o_.constant_lr || o_.steps <= 0) ? 0 : o_.steps; }   // what lr_at() gets: 0 = constant after the warm-up
+  static constexpr int kDpAutoMax = 4; int dp_seen_ = 0, dp_used_ = 1, dp_last_ = 0;
+  // --dp auto only pays when the helper is fast enough and its link is good enough: more groups also mean more traffic every step (the gradients), and a helper slower than the others holds every step back. So the trainer
+  // MEASURES: tps_[d] is the throughput (tokens/s, smoothed) seen with d groups, tn_[d] the steps measured. It climbs one level at a time (a level is tried once the one below has 3 steps), keeps a level that is at least
+  // 3% faster than the one below, and drops one that is not for half an hour (then it tries again: the helper, the link or the load may have changed).
+  double tps_[kDpAutoMax + 2] = {0}; int tn_[kDpAutoMax + 2] = {0}; int dp_cap_ = kDpAutoMax; double cap_until_ = 0;
+  int dp_target() {
+    if (dp_cap_ < kDpAutoMax && now() > cap_until_) { dp_cap_ = kDpAutoMax; for (auto& x : tn_) x = 0; }
+    int lvl = 1; while (lvl < dp_cap_ && tn_[lvl] >= 3) lvl++; return lvl;
+  }
+  void dp_note(int dp, double tps) {   // a step with `dp` groups ran at `tps` tokens/s (the first one after a change of dp is not counted: it carries the change)
+    if (dp != dp_last_) { dp_last_ = dp; return; }
+    if (dp < 1 || dp > kDpAutoMax) return; tps_[dp] = tn_[dp] ? 0.7 * tps_[dp] + 0.3 * tps : tps; tn_[dp]++;
+    if (dp > 1 && tn_[dp] >= 3 && tn_[dp - 1] >= 3 && tps_[dp] < 0.97 * tps_[dp - 1]) {
+      dp_cap_ = dp - 1; cap_until_ = now() + 1800;
+      printf("not using %d complete copies: it is slower (%.1f against %.1f tokens/s with %d) - the helper or its link is the bottleneck; trying again in 30 minutes\n", dp, tps_[dp], tps_[dp - 1], dp - 1); fflush(stdout);
+    }
+  }   // --dp auto: the most groups it will use, and how many it used at the last plan
   double last_repair_check_ = 0, last_scan_ = 0, last_grow_note_ = 0; int stall_s_ = 5; long last_grow_ = 0; std::deque<double> grow_hist_;   // grow_hist_: the losses of the last steps at this size (twice grow_every of them)
   // Has the current size had its say? The mean loss of the last grow_every steps against the grow_every before: if it fell by less than grow_gain, more training at this size no longer helps and
   // capacity (a new block, computing what the model computes now) is what the model lacks. Too few steps at this size to tell: no.
@@ -460,13 +477,18 @@ class DistTrainer {
     };
     if (!build(cand, p.hops)) return false;
     std::map<std::string, std::set<std::string>> used; for (auto& h : p.hops) for (auto& s : h.shards) used[s].insert(h.a.node);
-    for (int g = 1; g < o_.dp; g++) {   // data parallelism: every further group gets replicas the earlier groups do not use for that shard
+    // --dp auto (o_.dp == 0): as many groups as there are complete copies of the model on live nodes right now (at most kDpAutoMax, and no more than the batch has sequences): a helper that joins is used from the next
+    // step, one that leaves is not missed (the step in flight is retried on the copies that are left). The groups are summed in group order as always, so a run with a helper is a valid run, but not bit for bit the run without one.
+    const int want = o_.dp > 0 ? o_.dp : std::max(1, std::min(std::min(kDpAutoMax, o_.batch), dp_target()));
+    for (int g = 1; g < want; g++) {   // data parallelism: every further group gets replicas the earlier groups do not use for that shard
       auto cd = cand; for (auto& [sh, nodes] : used) for (auto& nd : nodes) cd[sh].erase(nd);
       std::vector<Hop> hops; std::string why;
-      if (!build(cd, hops)) { err = "--dp " + std::to_string(o_.dp) + " needs " + std::to_string(o_.dp) + " current replicas of every shard on live nodes (replication >= " + std::to_string(o_.dp) + "): " + err; return false; }
+      if (!build(cd, hops)) { if (o_.dp == 0) { err.clear(); break; } err = "--dp " + std::to_string(o_.dp) + " needs " + std::to_string(o_.dp) + " current replicas of every shard on live nodes (replication >= " + std::to_string(o_.dp) + "): " + err; return false; }
       for (auto& h : hops) for (auto& s : h.shards) used[s].insert(h.a.node);
       p.groups.push_back(hops);
     }
+    dp_used_ = (int)p.groups.size() + 1;
+    if (o_.dp == 0 && (int)p.groups.size() + 1 != dp_seen_) { dp_seen_ = (int)p.groups.size() + 1; printf("training now uses %d complete cop%s of the model at the same time (--dp auto)\n", dp_seen_, dp_seen_ == 1 ? "y" : "ies"); fflush(stdout); }
     for (auto& h : p.hops) for (auto& s : h.shards) for (auto& nd : cand[s]) if (nd != h.a.node) p.replicas[s].push_back(alive[nd]);
     for (auto& [n, m] : actual) p.nodes.push_back(alive[n]);
     return true;

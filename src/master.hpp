@@ -206,6 +206,8 @@ class Master {
   // Serving while training (docs/DESIGN.md, "Training and serving at the same time"): a trainer that keeps its working state in the workers' RAM leaves the
   // disk copies alone and publishes snapshot sets; the model is then served at an EPOCH = a version every shard can be read at (live copy or set).
   std::atomic<int> repairs_pending_{0};   // shards the reconciler would copy or drop if training did not hold it back (the trainer opens a repair window when there are some)
+  bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
+  static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
   std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; bool cool_ = true; std::atomic<bool> cooling_{false}; double cool_t_ = 0, cool_note_t_ = 0; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
@@ -233,7 +235,7 @@ class Master {
     std::string tmp = dir_ + "/master.txt.tmp"; seq_++;   // every save is a new version of the replicated state
     { std::ofstream f(tmp);
       f << "format " << formats::state_write_format(cfg.arch, cfg.moe()) << "\n";   // the first line: which format this file is in (a program that reads an older format migrates, one that reads a newer one does not lead it)
-      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\ncool " << (cool_ ? 1 : 0) << "\n";
+      f << "config " << cfg.vocab << ' ' << cfg.d << ' ' << cfg.layers << ' ' << cfg.heads << ' ' << cfg.ctx << ' ' << ffs(cfg) << "\nreplication " << R << "\nrepauto " << (rep_auto_ ? 1 : 0) << ' ' << rep_auto_max_ << "\nseed " << seed << "\nint8 " << (int8_ ? 1 : 0) << "\ncool " << (cool_ ? 1 : 0) << "\n";
       f << "swarm_id " << swarm_id_ << "\nterm " << term_ << "\nseq " << seq_ << "\nhttp_port " << http_port_ << "\n"; if (!owner_pk_.empty()) f << "owner " << owner_pk_ << "\n";
       for (auto& [id, n] : nodes) if (now() - n.last < 600) f << "peer " << id << ' ' << n.host << ' ' << n.port << ' ' << (n.elig ? 1 : 0) << ' ' << n.first_wall << ' ' << n.avail << "\n";   // who to ask after a restart (and how long it has been around)
       for (auto& d : distrust_) f << "distrust " << d << "\n";   // nodes an audit caught giving wrong answers
@@ -260,7 +262,7 @@ class Master {
       std::istringstream f(line); std::string k; if (!(f >> k)) continue;
       if (k == "format") { int n = 0; f >> n; if (n > formats::kState()) throw std::runtime_error("the swarm's state is in format " + std::to_string(n) + ", written by a newer synczero; this program reads format " + std::to_string(formats::kState()) + " at most and must not lead it (it would lose what it does not understand): update this node"); continue; }
       if (k == "config") f >> cfg.vocab >> cfg.d >> cfg.layers >> cfg.heads >> cfg.ctx >> FfTok{cfg};
-      else if (k == "replication") f >> R; else if (k == "seed") f >> seed; else if (k == "int8") { int v = 1; f >> v; int8_ = v != 0; } else if (k == "cool") { int v = 1; f >> v; cool_ = v != 0; } else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
+      else if (k == "replication") f >> R; else if (k == "repauto") { int a = 1, m = 100; f >> a >> m; rep_auto_ = a != 0; if (m >= 2) rep_auto_max_ = m; } else if (k == "seed") f >> seed; else if (k == "int8") { int v = 1; f >> v; int8_ = v != 0; } else if (k == "cool") { int v = 1; f >> v; cool_ = v != 0; } else if (k == "name") { std::string ignored; f >> ignored; }   // (older states had a swarm name: there is only one swarm)
       else if (k == "owner") f >> owner_pk_; else if (k == "swarm_id") f >> swarm_id_; else if (k == "term") f >> term_; else if (k == "seq") f >> seq_; else if (k == "http_port") f >> http_port_;
       else if (k == "peer") { std::string a, b; int c, d; f >> a >> b >> c >> d; std::string rest; std::getline(f, rest); std::istringstream rs(rest); long fw = 0; double av = 1; if (rs >> fw >> av) known_[a] = {fw, av}; }
       else if (k == "bind") { std::string a, b; f >> a >> b; bound_pk_[a] = b; }
@@ -423,6 +425,14 @@ class Master {
       for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) * std::min(1.0, adt / avail_tau_s_); }   // availability: a three-day moving average of "was there" in real time (SYNCZERO_TEST_AVAIL_TAU_S shortens it for tests)
       update_epoch_locked();
       std::map<std::string, int> planned; int pending = 0;
+      // AUTOMATIC REPLICATION (v0.8.1; `ctl replication auto [MAX]`, on by default, saved with the swarm): while the swarm is small, every node that can hold the WHOLE model comfortably (three times its size - weights and
+      // optimizer state - within a quarter of its disk quota) keeps a copy of every shard: copies = the number of such nodes. A computer that is simply started is then a complete copy the trainer can use for data parallelism
+      // (`--dp auto`), and one that leaves is not missed. Above MAX such nodes (default 100) the fixed replication factor applies again. Each step ships the update to every replica, so this is for models that are small next to
+      // the nodes' disks; SYNCZERO_NO_HELPERS=1 turns it off.
+      int helper_target = 0;
+      if (rep_auto_ && helpers_on()) { size_t model_b = 0; for (auto& shard : shard_names(c)) model_b += shard_bytes(c, shard);
+        int capable = 0; for (auto& [nm, n] : nodes) if (alive(n) && !n.distrusted && (!n.quota || (double)model_b * 3 <= 0.25 * (double)n.quota)) capable++; helper_target = capable <= rep_auto_max_ ? capable : 0; }
+      rep_now_ = std::max(R, helper_target);
       auto free_frac = [&](const Node& n) { return n.quota ? ((double)n.quota - n.used - n.pending) / n.quota : 1.0; };
       auto avail_of = [&](const Node* n) { return n->always_on ? std::max(n->avail, 0.99) : n->avail; };   // (a node that says it runs around the clock is trusted to)
       auto avails = [&](const std::vector<Node*>& v) { std::vector<double> a; for (Node* n : v) a.push_back(avail_of(n)); return a; };
@@ -467,15 +477,15 @@ class Master {
                           if (!tn) tn = pick(); if (tn) { acts.push_back({"INIT", shard, tn->name, ""}); tn->pending += need; planned[tn->name]++; } continue; }
         // What would the reconciler do for this shard? (Counted even while training holds it back, so that the trainer can open a repair window: `repairs_pending` in the status.)
         const bool ao_short = !fresh.empty() && ao_fresh < A && ao_target() != nullptr;
-        const int Rt = avail::copies_wanted(R, avails(fresh));   // R, or more when the nodes that hold the copies are not there often enough (src/avail.hpp)
+        const int Rt = std::max(helper_target, avail::copies_wanted(R, avails(fresh)));   // R, or more when the nodes that hold the copies are not there often enough (src/avail.hpp)
         auto drop_pick = [&]() -> Node* {   // a surplus copy that can go: the rest must stay reachable
-          if ((int)fresh.size() <= R) return nullptr;
+          if ((int)fresh.size() <= Rt) return nullptr;
           std::vector<Node*> cand; for (Node* n : fresh) if (!(n->always_on && ao_fresh <= A)) cand.push_back(n); if (cand.empty()) return nullptr;
           Node* w = *std::min_element(cand.begin(), cand.end(), [&](Node* a, Node* b) { return free_frac(*a) < free_frac(*b); });
-          const size_t wi = (size_t)(std::find(fresh.begin(), fresh.end(), w) - fresh.begin()); return avail::may_drop(R, avails(fresh), wi) ? w : nullptr;
+          const size_t wi = (size_t)(std::find(fresh.begin(), fresh.end(), w) - fresh.begin()); return avail::may_drop(Rt, avails(fresh), wi) ? w : nullptr;
         };
         const bool short_r = !fresh.empty() && (int)fresh.size() < Rt && (!stale.empty() || pick() != nullptr);
-        const bool extra = !fresh.empty() && (drop_pick() != nullptr || ((int)fresh.size() >= R && !stale.empty()));
+        const bool extra = !fresh.empty() && (drop_pick() != nullptr || ((int)fresh.size() >= Rt && !stale.empty()));
         if (ao_short || short_r || extra) pending++;
         if (maintenance_ || training_) continue;   // a weight update (push / training) is running: its writer owns the versions, repairing now would race with it (a FETCH would copy a worker's RAM training state). Repair resumes afterwards - or in a window the trainer opens.
         if (fresh.empty()) continue;  // nothing to copy from (lost, or waiting for a node to return)
@@ -827,6 +837,8 @@ class Master {
     msg = "grown to " + std::to_string(nc.layers) + " layers, d " + std::to_string(nc.d) + ", ff " + ffs(nc) + "; every shard at version " + std::to_string(newver) + " (replicas are being repaired)";
     return true;
   }
+  bool replication_auto() { std::lock_guard<std::mutex> lk(mu_); return rep_auto_; } int replication_auto_max() { std::lock_guard<std::mutex> lk(mu_); return rep_auto_max_; }
+  void set_replication_auto(bool on, int mx) { std::lock_guard<std::mutex> lk(mu_); rep_auto_ = on; if (mx >= 2) rep_auto_max_ = mx; save(); log("automatic replication %s (up to %d nodes)", on ? "on" : "off", rep_auto_max_); }
   void set_replication(int r) { std::lock_guard<std::mutex> lk(mu_); R = r; save(); log("replication factor set to %d", r); }
 
   // The route of a request: the shards cut into runs, each run on a node that holds it, so that the sum of the round trips (from the leader's node through the nodes and back) plus a small price for each hop and
@@ -1336,7 +1348,7 @@ class Master {
       Json seeds = Json::array(); { const auto names = shard_names(cfg); for (auto& [nm, n] : nodes) if (n.always_on) { size_t held = 0; for (auto& sn : names) if (n.shards.count(sn)) held++; seeds.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("alive", alive(n)).set("shards", held).set("of", names.size())); } }
       life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note).set("repairs_pending", repairs_pending_.load()).set("always_on", seeds); }
     Json out = Json::object();
-    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("audit", aud).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("audit", aud).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("replication_auto", rep_auto_).set("replication_now", rep_now_ > 0 ? rep_now_ : R).set("replication_auto_max", rep_auto_max_).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -1425,7 +1437,9 @@ class DistBackend : public Backend {
       return true;
     }
     if (method != "POST" || path != "/admin/replication") return false;
-    try { int r = (int)Json::parse(body).get("replication").num(0);
+    try { const Json bj = Json::parse(body);
+      if (bj.get("auto").t == Json::Bool) { m_.set_replication_auto(bj.get("auto").b, (int)bj.get("max").num(0)); out = Json::object().set("replication_auto", m_.replication_auto()).set("max", m_.replication_auto_max()).dump(); return true; }
+      int r = (int)bj.get("replication").num(0);
       if (r < 1 || r > 16) { code = 400; out = "{\"error\":\"replication must be 1..16\"}"; return true; }
       m_.set_replication(r); out = Json::object().set("replication", r).dump();
     } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; }
