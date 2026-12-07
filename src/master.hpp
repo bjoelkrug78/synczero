@@ -208,6 +208,8 @@ class Master {
   std::atomic<int> repairs_pending_{0};   // shards the reconciler would copy or drop if training did not hold it back (the trainer opens a repair window when there are some)
   bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
   static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
+  long long f_ver_ = -1, f_at_ = 0, q_ver_ = -1, q_at_ = 0; long best_f_ = -1, best_q_ = -1; std::map<long long, long long> vt_f_, vt_q_;   // step -> the time (seconds since 1970) that version was first seen: the VERSION NUMBER people see is that time
+    // the float32 model's published version and the int8 copy's, each with the time (seconds since 1970, 64 bits: a plain long is 32 bits on Windows) it first appeared here
   std::atomic<bool> training_{false}; std::atomic<double> training_beat_{0}; long epoch_ = -1; bool int8_ = true; bool cool_ = true; std::atomic<bool> cooling_{false}; double cool_t_ = 0, cool_note_t_ = 0; double q8_behind_since_ = 0; /* int8_: serve from the int8 copies when every shard has one (the owner: `ctl serve int8 on|off`) */ std::string numerics_; std::string trainer_id_; bool intent_on_ = true; std::string intent_args_; double last_req_t_ = 0;   // trainer_id_: who holds the training mode; intent_*: the swarm trains by itself - ON unless the owner turns it off (replicated state); last_req_t_: when a request last started or ended   // epoch_ (under mu_): the version new sessions are served at while training_
   std::atomic<long> st_rpcs{0}, st_hop_us{0}, st_worker_us{0}, st_prefills{0}, st_decodes{0}, st_recoveries{0}, st_busy{0};  // pipeline latency stats
 
@@ -242,7 +244,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -277,6 +279,8 @@ class Master {
       else if (k == "update") { std::string rest; std::getline(f, rest); update::Manifest::parse_line("update" + rest, upd_); }
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
+      else if (k == "vstamp") { f >> f_ver_ >> f_at_ >> q_ver_ >> q_at_; if (f_ver_ >= 0) vt_f_[f_ver_] = f_at_; if (q_ver_ >= 0) vt_q_[q_ver_] = q_at_; }
+      else if (k == "vt") { std::string w; long long a = 0, b = 0; f >> w >> a >> b; (w == "f" ? vt_f_ : vt_q_)[a] = b; }
       else if (k == "train_intent") { std::string st, rest; f >> st; std::getline(f, rest); std::string why; rest = intent::normalize(rest); intent_on_ = st != "off"; intent_args_ = intent::valid(rest, why) ? rest : ""; }
       else if (k == "budget2") { std::string rest; std::getline(f, rest); BudgetPolicy q; if (q.parse(rest)) { q.clamp(); policy_ = q; } }
       else if (k == "grown") { std::string n; uint64_t gs = 0; long os = -1; f >> n >> gs >> os; Sh& g = sh[n]; g.zero = true; g.gseed = gs; g.ostep = os; }
@@ -641,6 +645,14 @@ class Master {
   // has an int8 copy of a version on some live node. With int8 on, the newest complete int8 epoch is served as long as it is not older than what could be served in float - or, while training, for q8_grace_s
   // seconds after a newer float version appeared (the nodes quantize a new version within seconds; serving does not flap between the two precisions for that). Not training: only the live version itself.
   static constexpr double q8_grace_s = 60;
+  static long long unix_s() { return (long long)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+  void note_versions_locked() {   // a version that is new to this master gets the time (the leader's clock) it was first seen
+    const long long fv = best_f_ >= 0 ? best_f_ : (long long)model_version_locked(); if (fv != f_ver_) { f_ver_ = fv; f_at_ = unix_s(); vt_f_[fv] = f_at_; if (vt_f_.size() > 64) vt_f_.erase(vt_f_.begin()); dirty_ = true; }
+    if (best_q_ >= 0) { const long long qv = q8::epoch_version(best_q_); if (qv != q_ver_) { q_ver_ = qv; q_at_ = unix_s(); vt_q_[qv] = q_at_; if (vt_q_.size() > 64) vt_q_.erase(vt_q_.begin()); dirty_ = true; } }
+  }
+  long long stamp_of(const std::map<long long, long long>& m, long v) const { auto it = m.find(v); return it == m.end() ? 0 : it->second; }
+  static long node_f32_(const Node& n) { long v = -1; for (auto& kv : n.shards) v = std::max(v, kv.second); return v; }
+  static long node_q8_(const Node& n) { long v = -1; for (auto& kv : n.sets) for (long e : kv.second) if (q8::is_epoch(e)) v = std::max(v, q8::epoch_version(e)); return v; }
   void update_epoch_locked() {
     long best_f = -1, best_q = -1;
     if (training_) {
@@ -651,6 +663,7 @@ class Master {
       std::set<long> cq; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [s, vs] : n.sets) for (long e : vs) if (q8::is_epoch(e)) cq.insert(e);
       for (auto it = cq.rbegin(); it != cq.rend(); ++it) if (epoch_complete_locked(*it)) { best_q = *it; break; }
     }
+    best_f_ = best_f; best_q_ = best_q; note_versions_locked();
     long best = best_f;
     if (best_q >= 0) {
       const long live_v = model_version_locked(), ref = training_ ? (best_f >= 0 ? best_f : live_v) : live_v, vq = q8::epoch_version(best_q);
@@ -1283,7 +1296,7 @@ class Master {
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
-          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("bench", n.bench).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget).set("dashboard", n.api_port > 0 ? n.host + ":" + std::to_string(n.api_port) : std::string()));
+          .set("disk_read_bytes", n.read_bytes).set("disk_stall_ms", n.stall_ms).set("threads", n.threads).set("bench", n.bench).set("f32_version", (double)node_f32_(n)).set("int8_version", (double)node_q8_(n)).set("f32_at", (double)stamp_of(vt_f_, node_f32_(n))).set("int8_at", (double)stamp_of(vt_q_, node_q8_(n))).set("sessions", n.sessions).set("writes_24h_bytes", n.wr24).set("write_budget_bytes", n.wbudget).set("dashboard", n.api_port > 0 ? n.host + ":" + std::to_string(n.api_port) : std::string()));
     }
     for (auto& shard : shard_names(cfg)) {
       Sh& s = sh[shard]; model_bytes += shard_bytes(cfg, shard);
@@ -1296,7 +1309,7 @@ class Master {
     }
     Json model = Json::object(); model.set("arch", cfg.arch ? "llama" : "classic").set("experts", cfg.experts).set("topk", cfg.topk).set("params", count_params(cfg)).set("bytes", model_bytes).set("layers", cfg.layers).set("d_model", cfg.d).set("version", model_version_locked());
     // what is being served: the live model, or (while a trainer keeps its state in RAM) the newest published version of it
-    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("int8", int8_).set("training", training_.load());
+    Json serving = Json::object(); serving.set("mode", maintenance_ ? "maintenance" : training_ ? "training" : "live").set("version", epoch_ >= 0 ? q8::epoch_version(epoch_) : model_version_locked()).set("precision", q8::is_epoch(epoch_) ? "int8" : "float32").set("float32", Json::object().set("version", (double)f_ver_).set("at", (double)f_at_)).set("int8_copy", Json::object().set("version", (double)q_ver_).set("at", (double)q_at_)).set("int8", int8_).set("training", training_.load());
     Json cap = Json::object(); cap.set("total_quota_bytes_alive_nodes", total_quota).set("has_unlimited_nodes", unlimited).set("usable_model_bytes", total_quota / std::max(R, 1)).set("bytes_stored_at_full_replication", model_bytes * R);
     Json pipe = Json::object(), route = Json::array(); { std::set<std::string> none; std::vector<Seg> segs; std::string err; const bool ok = plan_route_locked(none, segs, err, epoch_); if (!ok) pipe.set("error", err);
       for (auto& seg : segs) { Json ss = Json::array(); for (auto& x : seg.shards) ss.push(x); route.push(Json::object().set("node", seg.node).set("label", net::disp(seg.node)).set("shards", ss)); }

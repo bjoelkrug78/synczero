@@ -35,7 +35,7 @@ button{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;
 <h2>Throughput</h2><div class="card"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="tps">0</b><span>tokens/s now</span></div><svg id="spark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="perf"></div></div></div>
 <h2>Training</h2><div class="card" id="trcard"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="trstep">-</b><span id="trsub">no training run yet</span></div><svg id="trspark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="trinfo"></div></div></div>
 <h2>Map</h2><div class="card"><svg id="map" viewBox="0 14 720 282" style="width:100%;height:auto;display:block;border-radius:8px"></svg><div class="small" id="mapnote"></div></div>
-<h2>Nodes</h2><div class="wrap"><table><thead><tr><th>node</th><th>address</th><th>where</th><th>release</th><th>disk used / quota</th><th>RAM: weights + KV / quota</th><th>RAM hit</th><th>sessions</th><th>cpu</th><th>fs free</th><th>shards</th></tr></thead><tbody id="nodes"></tbody></table></div>
+<h2>Nodes</h2><div class="wrap"><table><thead><tr><th>node</th><th>address</th><th>where</th><th>release</th><th>disk used / quota</th><th>RAM: weights + KV / quota</th><th>RAM hit</th><th>sessions</th><th>cpu</th><th>fs free</th><th>shards</th><th>versions held</th></tr></thead><tbody id="nodes"></tbody></table></div>
 <h2>Token budgets</h2><div class="small" id="bsub"></div><div class="wrap"><table><thead><tr><th>node</th><th>entitlement (tokens/s)</th><th>bucket</th><th>used</th><th>served / refused</th></tr></thead><tbody id="budget"></tbody></table></div>
 <h2>Pipeline route (one generation step)</h2><div class="route" id="route"></div>
 <h2>Requests</h2><div class="wrap"><table><thead><tr><th>request</th><th>state</th><th>prompt tok</th><th>new tok</th><th>seconds</th><th>tok/s</th></tr></thead><tbody id="reqs"></tbody></table></div>
@@ -88,7 +88,9 @@ function render(s){
   c.appendChild(card('disk quota',hs(n.disk_quota_bytes),'used '+hs(n.disk_used_bytes)));
   c.appendChild(card('RAM quota',hs(n.ram_quota_bytes),'in use '+hs(n.ram_in_use_bytes)));
   c.appendChild(card('model',hs(n.model_bytes),'x'+s.replication+' = '+hs(n.model_stored_bytes)+' stored'));
-  var sv=s.serving||{};if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',(sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model')+(sv.precision==='int8'?' · int8 weights (faster)':' · float32')));
+  function stamp(a){return a>0?new Date(a*1000).toISOString().slice(0,19).replace('T',' ')+' UTC':'-'}function stampS(a){return a>0?new Date(a*1000).toISOString().slice(5,16).replace('T',' '):'?'}
+  var sv=s.serving||{};if(sv.float32&&sv.float32.version>=0)c.appendChild(card('float32 model (the truth)',stamp(sv.float32.at),'version '+sv.float32.at+' · step '+sv.float32.version));if(sv.int8_copy&&sv.int8_copy.version>=0)c.appendChild(card('int8 copy (inference only)',stamp(sv.int8_copy.at),'version '+sv.int8_copy.at+' · step '+sv.int8_copy.version));
+  if(sv.mode)c.appendChild(card('serving version',sv.version>=0?String(sv.version):'-',(sv.mode==='training'?'a published snapshot, training goes on':sv.mode==='maintenance'?'out of service':'the live model')+(sv.precision==='int8'?' · int8 weights (faster)':' · float32')));
   c.appendChild(card('usable capacity',hs(n.usable_model_bytes),((n.model_fill||0)*100).toFixed(2)+'% full'));
   var dd=s.data||{};if(dd.shards>0)c.appendChild(card('corpus in the swarm',hs(dd.bytes),dd.shards+' chunks, '+dd.copies_min+'+ copies each'+(dd.under_replicated?' ('+dd.under_replicated+' being copied)':'')+(dd.lost?' - '+dd.lost+' LOST':'')));
   if(tt.trained_tokens>=0)c.appendChild(card('trained on',hm(tt.trained_tokens)+' tokens',trRate>0?hm(trRate)+' tokens/s now':'idle'));
@@ -117,7 +119,7 @@ function render(s){
     td(r,x.address);td(r,x.located?((x.place?x.place.replace(/_/g,' ')+' ':'')+'('+x.lat.toFixed(1)+', '+x.lon.toFixed(1)+')'):'-','small');td(r,x.version||'-','small');var d=td(r,'');d.appendChild(bar([{v:x.used_bytes,c:'b1'}],x.quota_bytes));d.appendChild(el('div','small',hs(x.used_bytes)+' / '+(x.quota_bytes?hs(x.quota_bytes):'unlimited')));
     var q=td(r,'');q.appendChild(bar([{v:x.ram_weights_bytes,c:'b1'},{v:x.ram_kv_bytes,c:'b2'}],x.ram_quota_bytes));q.appendChild(el('div','small',hs(x.ram_weights_bytes)+' + '+hs(x.ram_kv_bytes)+' / '+(x.ram_quota_bytes?hs(x.ram_quota_bytes):'unlimited')));
     var t=(x.cache_hits||0)+(x.cache_misses||0);td(r,t?(100*x.cache_hits/t).toFixed(0)+'%':'-');td(r,String(x.sessions||0));
-    td(r,(x.threads||0)+' thr · load '+(x.load1||0).toFixed(1)+'/'+(x.hw_threads||0));td(r,hs(x.fs_free_bytes));td(r,(x.shards||[]).join(' '),'small');tb.appendChild(r)});
+    td(r,(x.threads||0)+' thr · load '+(x.load1||0).toFixed(1)+'/'+(x.hw_threads||0));td(r,hs(x.fs_free_bytes));td(r,(x.shards||[]).join(' '),'small');td(r,'f32 '+(x.f32_version>=0?stampS(x.f32_at)+' (step '+x.f32_version+')':'-')+' · int8 '+(x.int8_version>=0?stampS(x.int8_at)+' (step '+x.int8_version+')':'-'),'small');tb.appendChild(r)});
   var rt=$('route');rt.textContent='';var pl=s.pipeline||{};
   if(pl.available){(pl.route||[]).forEach(function(h,i){if(i)rt.appendChild(el('span','small','→'));rt.appendChild(el('span','hop',(h.label||h.node)+' ['+h.shards.join(',')+']'))})}else{rt.appendChild(el('span','small','unavailable: '+(pl.error||'')))}
   var rq=$('reqs');rq.textContent='';var R=s.requests||{},all=(R.active||[]).map(function(x){x.state='running';return x}).concat((R.recent||[]).slice().reverse());
