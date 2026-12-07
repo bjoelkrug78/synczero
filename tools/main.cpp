@@ -19,6 +19,7 @@
 #include "grow.hpp"
 #include "islands.hpp"
 #include "webdoor.hpp"
+#include "aggregator.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -713,6 +714,31 @@ static int cmd_ask() {
 static std::atomic<bool> g_islands_stop{false};
 // synczero islands replay --model DIR --deltas DIR --out DIR [--islands N] [--outer-lr 1.0] [--momentum 0.5] [--stale-alpha 0.5] [--max-stale N]: apply the arrivals a coordinator kept (--keep-deltas) to the model it started from
 // (a copy of it goes to --out); the same settings give the same weights as the run, bit for bit.
+// synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE [--web-code C] [--web-dir D]] [--window 5] [--allow KEY,..|--allow-any] [--coordinator-key KEY] [--key FILE]: a node of the tree
+// between helpers and the swarm (src/aggregator.hpp): it takes the helpers' float32 updates, combines the ones that arrive within a window into one and pushes that upstream (to a coordinator or to another aggregator).
+static int cmd_islands_aggregate() {
+  const std::string up = opt("--upstream", ""); const size_t cp = up.rfind(':'); if (up.empty() || cp == std::string::npos) { fprintf(stderr, "usage: synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE] [--window 5] [--allow KEY,...|--allow-any]\n"); return 2; }
+  const std::string uh = up.substr(0, cp), ukey = opt("--coordinator-key", ""); const int uport = atoi(up.c_str() + cp + 1);
+  const std::string kf = opt("--key", auth::home_dir() + "/.synczero/aggregator.key"); crypto::KeyPair k; if (!auth::load_key(kf, k)) { std::filesystem::create_directories(std::filesystem::path(kf).parent_path()); k = crypto::KeyPair::generate(); auth::save_key(kf, k); }
+  net::set_identity(k); printf("aggregator: key %s (the upstream's owner allows it with --allow %s)\n", k.pk_hex().c_str(), k.pk_hex().c_str()); fflush(stdout);
+  islands::Aggregator agg([&](const std::string& line, const std::string& pl, std::string& out) { net::Reply r = net::rpc(uh, uport, line, pl.empty() ? nullptr : &pl, 5000, 900000, ukey); out = r.payload; return r.line; }, optd("--window", 5));
+  agg.log = [](const std::string& m) { printf("[aggregator] %s\n", m.c_str()); fflush(stdout); };
+  { std::string a = opt("--allow", ""), kk; for (size_t i = 0; i <= a.size(); i++) { if (i == a.size() || a[i] == ',') { if (kk.size() == 64) agg.allow.insert(kk); else if (!kk.empty()) { fprintf(stderr, "--allow: '%s' is not a key (64 hex characters)\n", kk.c_str()); return 2; } kk.clear(); } else kk += a[i]; } }
+  agg.allow_any = has_flag("--allow-any"); agg.max_stale = (long)optd("--max-stale", 0); agg.alpha = (float)optd("--stale-alpha", 0.5);
+  std::string err; if (!agg.start(err)) { fprintf(stderr, "aggregator: %s\n", err.c_str()); return 1; }
+  const int ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--port", 7210)); if (ls < 0) { perror("aggregator: listen"); return 1; }
+  printf("[aggregator] helpers connect to port %d (islands: --coordinator HOST:%d); upstream %s, model at version %ld\n", net::bound_port(ls), net::bound_port(ls), up.c_str(), agg.version());
+  std::unique_ptr<islands::WebDoor<islands::Aggregator>> door; std::thread web; int wls = -1;
+  if (opt("--web-port", "") != "") {
+    islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
+    wo.code = opt("--web-code", ""); wo.log = agg.log; if (opt("--web-data", "") != "") wo.text = load_corpus(opt("--web-data", ""));
+    agg.allow_web = true; agg.expect = [&door] { return door ? door->active_helpers() : 1; }; door = std::make_unique<islands::WebDoor<islands::Aggregator>>(agg, wo); wls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7310));
+    if (wls < 0) { perror("aggregator: web port"); return 1; } printf("[aggregator] the browser helper page is on port %d\n", net::bound_port(wls)); fflush(stdout); web = std::thread([&] { door->run(wls, g_islands_stop); });
+  }
+  fflush(stdout); sig::block_stop_signals(); sig::on_stop([] { g_islands_stop = true; });
+  std::thread srv([&] { islands::run_server(agg, ls, g_islands_stop); }); while (!g_islands_stop) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  agg.stop(); srv.join(); if (web.joinable()) web.join(); printf("[aggregator] done: %ld arrivals combined into %ld upstream updates\n", agg.arrivals(), agg.pushes_upstream()); return 0;
+}
 static int cmd_islands_replay() {
   const std::string model = opt("--model", ""), deltas = opt("--deltas", ""), out = opt("--out", ""); if (model.empty() || deltas.empty() || out.empty()) { fprintf(stderr, "usage: synczero islands replay --model DIR (the model the run started from) --deltas DIR (its --keep-deltas) --out DIR [--islands N --outer-lr X --momentum X --stale-alpha X --max-stale N]\n"); return 2; }
   if (std::filesystem::exists(out)) { fprintf(stderr, "%s exists: the replay writes a NEW directory\n", out.c_str()); return 2; }
@@ -1281,6 +1307,7 @@ int main(int argc, char** argv) {
     if (A[0] == "data") return cmd_data(resolve_http(opt("--master", "")));
     if (A[0] == "tokenizer") return cmd_tokenizer();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "replay") return cmd_islands_replay();
+    if (A[0] == "islands" && A.size() > 1 && A[1] == "aggregate") return cmd_islands_aggregate();
     if (A[0] == "islands" && A.size() > 1 && A[1] == "serve") return cmd_islands_serve();   // training over slow links (experimental)
     if (A[0] == "island") return cmd_island();
     if (A[0] == "backup") return cmd_backup();

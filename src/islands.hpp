@@ -35,7 +35,7 @@ namespace swarm::islands {
 // A standing run in OUTER mode takes no corpus and computes no gradient: every step is the next ARRIVAL of an island - its pseudo-gradient, split by shard and staged on the shard's holders (OUTERSTAGE: the Nesterov step
 // with its momentum in the shard's .opt), committed with the same TCOMMIT as training. So it has the lease on the training mode, the working state in the workers' RAM, snapshots (the model is served at the last one),
 // repair of a torn commit and recovery after a change of leader - all of the trainer's. The island front (src/islands.hpp, HolderFront) is where arrivals come from and replies go to.
-struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
+struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; long members = 1; /* an aggregator sends the mean of this many helpers */ bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
 struct OuterFeed {
   virtual ~OuterFeed() {}
   virtual bool next(OuterArrival& a, int wait_ms) = 0;                                                     // the next arrival, in the order they came (waits up to wait_ms)
@@ -67,12 +67,12 @@ class Coordinator {
     if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined at version " + std::to_string(version_)); return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(version_); }
     if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); return "OK " + std::to_string(version_); }
     if (cmd == "PUSH") {
-      long base = -1; std::string fmt; double tokens = 0; is >> base >> fmt >> tokens; Tensors d;
+      long base = -1, members = 1; std::string fmt; double tokens = 0; is >> base >> fmt >> tokens >> members; if (members < 1) members = 1; Tensors d;
       if (fmt != "f32" && !(fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       if (!decode_delta(c_, payload, fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model";
       std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
-      const float scale = (1.f / n_) * stale_weight(stale, alpha_);
+      const float scale = ((float)members / n_) * stale_weight(stale, alpha_);
       for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
       version_++; arrivals_++; tokens_ += tokens;
       char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), base, stale, scale, tokens, version_); log(buf);
@@ -152,7 +152,7 @@ class HolderFront : public OuterFeed {
       out = cache_; return "OK " + std::to_string(cache_ver_);
     }
     if (cmd == "PUSH") {
-      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens; p->a.payload = payload; p->a.peer = peer;
+      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens >> p->a.members; if (p->a.members < 1) p->a.members = 1; p->a.payload = payload; p->a.peer = peer;
       if (p->a.fmt != "f32" && !(p->a.fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model"; }
       std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
@@ -177,11 +177,12 @@ class HolderFront : public OuterFeed {
       p->stale = stale; p->w = stale_weight(stale, alpha); keep.push_back(p); sw.push_back(p->w);
     }
     cv_.notify_all(); if (keep.empty()) return false;
-    const float N = (float)std::max<size_t>(keep.size(), (size_t)std::max(1, expect ? expect() : 1)); Tensors sum; double tok = 0; bool first = true;
-    double mean_tok = 0; for (auto& p : keep) mean_tok += p->a.tokens; mean_tok = keep.empty() ? 1 : std::max(1.0, mean_tok / (double)keep.size());   // (weighted by the tokens each one trained on: a machine that managed half the steps counts half)
+    double U = 0; for (auto& p : keep) U += (double)p->a.members;   // helpers behind these arrivals (an aggregator's arrival counts for all of its members)
+    const float N = (float)std::max(U, (double)std::max(1, expect ? expect() : 1)); Tensors sum; double tok = 0; bool first = true;
+    double mean_tok = 0; for (auto& p : keep) mean_tok += p->a.tokens; mean_tok = keep.empty() ? 1 : std::max(1.0, mean_tok / U);   // tokens per helper   // (weighted by the tokens each one trained on: a machine that managed half the steps counts half)
     for (size_t i = 0; i < keep.size(); i++) {
       Tensors d; if (!decode_delta(c_, keep[i]->a.payload, keep[i]->a.fmt == "q8", d)) { keep[i]->reply = "ERR the pseudo-gradient has the wrong size"; keep[i]->done = true; keep[i] = nullptr; continue; }
-      const float f = sw[i] * (float)(std::max(1.0, keep[i]->a.tokens) / mean_tok) / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
+      const float f = sw[i] * (float)keep[i]->a.members * (float)(std::max(1.0, keep[i]->a.tokens / (double)keep[i]->a.members) / mean_tok) / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
       for (auto& kv : d) { auto& v = sum[kv.first]; for (size_t k = 0; k < v.size(); k++) v[k] += f * kv.second[k]; } tok += keep[i]->a.tokens; keep[i]->w = f;
     }
     curv_.clear(); for (auto& p : keep) if (p) curv_.push_back(p); if (curv_.empty()) return false;
