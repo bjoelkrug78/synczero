@@ -9,6 +9,7 @@
 #pragma once
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -36,7 +37,7 @@ template <class H> class WebDoor {
     }
   }
  private:
-  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_; std::vector<double> norms_;
+  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_; std::vector<double> norms_; std::deque<float> loss_;   // loss_: what the helpers say their training loss was, in the order their updates were accepted (display only)
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static std::string file(const std::string& p) { std::ifstream f(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); }
   static bool reply(int fd, int code, const std::string& body, const std::string& type = "text/plain; charset=utf-8", const std::string& extra = "") {
@@ -70,7 +71,7 @@ template <class H> class WebDoor {
       const std::string base = header("x-base"), fmt = header("x-fmt"), tok = header("x-tokens"); if (fmt != "q8" && fmt != "f32") return void(reply(fd, 200, "ERR format: q8 or f32"));
       double norm = 0; if (!plausible(body, fmt == "q8", norm)) { o_.log("an update from " + peer + " was refused: not a number, or far out of line with the others (size " + std::to_string(norm) + ")"); return void(reply(fd, 200, "ERR refused: the update looks wrong")); }
       const std::string r = h_.handle("ISLAND PUSH " + std::to_string(atol(base.c_str())) + " " + fmt + " " + std::to_string(atof(tok.c_str())), body, who, out);
-      if (r.rfind("OK", 0) == 0) { std::lock_guard<std::mutex> lk(mu_); norms_.push_back(norm); if (norms_.size() > 40) norms_.erase(norms_.begin()); }
+      if (r.rfind("OK", 0) == 0) { std::lock_guard<std::mutex> lk(mu_); { const double l = atof(header("x-loss").c_str()); if (std::isfinite(l) && l > 0 && l < 100) { loss_.push_back((float)l); if (loss_.size() > 150) loss_.pop_front(); } } norms_.push_back(norm); if (norms_.size() > 40) norms_.erase(norms_.begin()); }
       return void(reply(fd, 200, clean(r)));
     }
     reply(fd, 404, "not found");
@@ -79,7 +80,8 @@ template <class H> class WebDoor {
   std::string stats() {
     const Config& c = h_.config(); double params = 0; for (auto& sp : model_specs(c)) params += (double)spec_numel(sp); size_t active = 0; const double t = now_s();
     { std::lock_guard<std::mutex> lk(mu_); for (auto& kv : last_push_) if (t - kv.second < 300) active++; }
-    char b[300]; snprintf(b, sizeof b, "{\"parameters\":%.0f,\"version\":%ld,\"arrivals\":%ld,\"tokens\":%.0f,\"helpers_now\":%zu}", params, h_.version(), h_.arrivals(), h_.tokens(), active); return b;
+    char b[300]; snprintf(b, sizeof b, "{\"parameters\":%.0f,\"version\":%ld,\"arrivals\":%ld,\"tokens\":%.0f,\"helpers_now\":%zu,\"loss\":[", params, h_.version(), h_.arrivals(), h_.tokens(), active); std::string o = b;
+    { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < loss_.size(); i++) { char v[24]; snprintf(v, sizeof v, "%s%.3f", i ? "," : "", (double)loss_[i]); o += v; } } return o + "]}";
   }
   // The update must decode, hold only finite numbers, and not be o_.outlier_x times larger than the median of the recent accepted ones.
   bool plausible(const std::string& payload, bool q8, double& norm) {

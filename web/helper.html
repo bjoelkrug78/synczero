@@ -16,9 +16,10 @@ label{display:flex;justify-content:space-between;gap:10px;align-items:center}inp
 <p class="mut">This page lends your device's processor to the training of a shared language model. Nothing is installed; closing the page stops it.</p>
 <div class="card grid"><div><div class="k">Model size</div><div class="v" id="s_par">-</div></div><div><div class="k">Helpers now</div><div class="v" id="s_help">-</div></div>
 <div><div class="k">Updates applied</div><div class="v" id="s_arr">-</div></div><div><div class="k">Tokens trained</div><div class="v" id="s_tok">-</div></div></div>
+<div class="card"><div class="k">Training loss of the network (lower is better)</div><canvas id="chart" height="110" style="width:100%;display:block"></canvas><p class="mut" id="lossnote">waiting for the first updates...</p></div>
 <div class="card"><button id="go">Start helping</button><p class="mut" id="state" style="margin-top:10px">Not started.</p></div>
-<div class="card grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
-<div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div>
+<div class="card"><div class="k" style="margin-bottom:6px">Your contribution</div><div class="grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Tokens you trained</div><div class="v" id="mytok">0</div></div><div><div class="k">All-time (this browser)</div><div class="v" id="alltok">0</div></div><div><div class="k">Share of the network</div><div class="v" id="share">-</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
+<div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div></div>
 <div class="card"><p class="mut" style="margin-bottom:8px">For a phone: keep this page open and in front, the screen on, on the charger and on Wi-Fi (a round downloads the model and uploads a small update). A locked screen pauses the training. The screen is held awake where the browser allows it (needs https).</p>
 <label>Training steps per round <input id="steps" type="number" min="1" max="200" value="10"></label></div>
 <div class="card"><pre id="log"></pre></div>
@@ -53,16 +54,24 @@ async function run(m) {
     const ver = parseInt(p.line.slice(3)); put(p.body); if (ex.hc_set_weights(p.body.length) !== 0) throw new Error('weights: ' + cstr(ex.hc_error()));
     const loss = ex.hc_train(m.steps, m.batch, m.lr); if (Number.isNaN(loss)) throw new Error('training: ' + cstr(ex.hc_error()));
     const len = ex.hc_delta(1); if (len < 0) throw new Error('delta: ' + cstr(ex.hc_error())); const d = new Uint8Array(ex.memory.buffer, ex.hc_out(), len).slice();
-    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'q8', 'X-Tokens': String(m.steps * m.batch * ctx) }, body: d }); const ans = new TextDecoder().decode(r.body);
+    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'q8', 'X-Tokens': String(m.steps * m.batch * ctx), 'X-Loss': String(loss) }, body: d }); const ans = new TextDecoder().decode(r.body);
     if (ans.startsWith('ERR too fast')) { await new Promise(r => setTimeout(r, 3000)); continue; }
     if (ans.startsWith('ERR stale')) { say('round ' + n + ' was too old (others were faster); pulling the newest'); continue; }
     if (!ans.startsWith('OK')) { say('round ' + n + ': ' + ans); await new Promise(r => setTimeout(r, 3000)); continue; }
-    postMessage({ t: 'round', n, loss, ms: performance.now() - t0, ans });
+    postMessage({ t: 'round', n, loss, ms: performance.now() - t0, ans, tokens: m.steps * m.batch * ctx });
   }
 }`;
 function big(x) { return x >= 1e9 ? (x / 1e9).toFixed(2) + ' B' : x >= 1e6 ? (x / 1e6).toFixed(2) + ' M' : x >= 1e3 ? (x / 1e3).toFixed(1) + ' k' : String(Math.round(x)); }
-async function stats() { try { const j = await (await fetch('/h/stats')).json(); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
-const $ = id => document.getElementById(id); let worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
+let lastStats = null;
+function draw(v) { const c = $('chart'), w = c.width = c.clientWidth * (devicePixelRatio || 1), h = c.height = 110 * (devicePixelRatio || 1), g = c.getContext('2d'); g.clearRect(0, 0, w, h); if (v.length < 2) return;
+  const sm = v.map((_, i) => { let a = 0, n = 0; for (let k = Math.max(0, i - 4); k <= i; k++) { a += v[k]; n++; } return a / n; }); const lo = Math.min(...sm), hi = Math.max(...sm), pad = 8 * (devicePixelRatio || 1);
+  const col = getComputedStyle(document.body).getPropertyValue('--acc') || '#1f6f5c'; g.strokeStyle = col.trim(); g.lineWidth = 2 * (devicePixelRatio || 1); g.beginPath();
+  sm.forEach((y, i) => { const px = pad + (w - 2 * pad) * i / (sm.length - 1), py = pad + (h - 2 * pad) * (hi === lo ? 0.5 : (hi - y) / (hi - lo)); i ? g.lineTo(px, py) : g.moveTo(px, py); }); g.stroke();
+  $('lossnote').textContent = 'from ' + sm[0].toFixed(2) + ' to ' + sm[sm.length - 1].toFixed(2) + ' over the last ' + v.length + ' updates'; }
+function mine() { let a = 0; try { a = +localStorage.getItem('synczero_tokens') || 0; } catch (e) {} return a; }
+function showMine(session) { $('mytok').textContent = big(session); $('alltok').textContent = big(mine() + 0); $('share').textContent = lastStats && lastStats.tokens > 0 ? (100 * Math.min(1, session / lastStats.tokens)).toFixed(session > 0 && session / lastStats.tokens < 0.001 ? 3 : 1) + ' %' : '-'; }
+async function stats() { try { const j = await (await fetch('/h/stats')).json(); lastStats = j; draw(j.loss || []); showMine(sessionTokens); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
+const $ = id => document.getElementById(id); let sessionTokens = 0, worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
 const code = new URLSearchParams(location.search).get('code') || '';
 function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent.slice(0, 4000); }
 function fmt(s) { s = Math.floor(s); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + s % 60 + 's' : Math.floor(s / 3600) + 'h ' + Math.floor(s % 3600 / 60) + 'm'; }
@@ -71,8 +80,8 @@ document.addEventListener('visibilitychange', () => { if (worker && document.vis
 function stop(msg) { if (worker) { worker.terminate(); worker = null; } clearInterval(tick); if (wake) { try { wake.release(); } catch (e) {} wake = null; } $('go').textContent = 'Start helping'; $('go').className = ''; $('state').textContent = msg || 'Stopped.'; }
 $('go').onclick = () => {
   if (worker) return stop('Stopped. Thank you!');
-  const blob = new Blob([WORKER], { type: 'text/javascript' }); worker = new Worker(URL.createObjectURL(blob)); rounds = 0; $('rounds').textContent = 0; t0 = Date.now();
-  worker.onmessage = e => { const m = e.data; if (m.t === 'log') log(m.msg); else if (m.t === 'fatal') { log('STOPPED: ' + m.msg); stop('Stopped: ' + m.msg); } else if (m.t === 'round') { rounds = m.n; $('rounds').textContent = m.n; $('loss').textContent = m.loss.toFixed(3); $('ms').textContent = (m.ms / 1000).toFixed(1) + 's'; $('state').textContent = 'Helping. Last answer: ' + m.ans; log('round ' + m.n + ': loss ' + m.loss.toFixed(3) + ' -> ' + m.ans); } };
+  const blob = new Blob([WORKER], { type: 'text/javascript' }); worker = new Worker(URL.createObjectURL(blob)); rounds = 0; sessionTokens = 0; $('rounds').textContent = 0; t0 = Date.now();
+  worker.onmessage = e => { const m = e.data; if (m.t === 'log') log(m.msg); else if (m.t === 'fatal') { log('STOPPED: ' + m.msg); stop('Stopped: ' + m.msg); } else if (m.t === 'round') { rounds = m.n; sessionTokens += m.tokens; try { localStorage.setItem('synczero_tokens', String(mine() + m.tokens)); } catch (e) {} showMine(sessionTokens); $('rounds').textContent = m.n; $('loss').textContent = m.loss.toFixed(3); $('ms').textContent = (m.ms / 1000).toFixed(1) + 's'; $('state').textContent = 'Helping. Last answer: ' + m.ans; log('round ' + m.n + ': loss ' + m.loss.toFixed(3) + ' -> ' + m.ans); } };
   worker.onerror = e => { log('error: ' + e.message); stop('Stopped: ' + e.message); };
   worker.postMessage({ base: location.origin, code, steps: Math.max(1, Math.min(200, +$('steps').value || 10)), batch: 4, lr: 3e-3 });
   $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
