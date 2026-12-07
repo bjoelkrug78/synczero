@@ -52,6 +52,7 @@ OUT=$(status n1 | jget "d['life']['always_on'][0]['label'] if d['life']['always_
 
 echo; echo "== 2) a second computer finds the swarm and joins it"
 cat > $D/answers2.txt <<ANS
+n
 $D/n2
 1G
 256M
