@@ -2,6 +2,7 @@
 #include <cstdio>
 #include "expert_profile.hpp"
 #include "grow.hpp"
+#include "island_core.hpp"
 using namespace swarm;
 static int fails = 0, checks = 0;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -33,5 +34,19 @@ int main() {
     std::map<std::string, std::vector<float>> w5; for (auto& kv : nw) w5[kv.first] = kv.second; Model m5(nc, [&](const std::string& n) { return w5.at(n).data(); }); std::vector<int> seq(c.ctx + 1); for (int k = 0; k <= c.ctx; k++) seq[k] = (unsigned char)text[k];
     const double l4 = m.fwd_bwd(seq.data(), c.ctx, 0.f), l5 = m5.fwd_bwd(seq.data(), c.ctx, 0.f); CHECK(std::isfinite(l5) && std::fabs(l5 - l4) < 1.0);   // (not function-preserving: the router may send a token to the copy instead of another expert)
     CHECK(ffs(nc) == ffs(c).substr(0, ffs(c).size()) + "s1" || ffs(nc).find("x5t2s1") != std::string::npos); Config rd; std::istringstream is("64 " + ffs(nc)); (void)rd; }
+  // allowed experts: a masked expert is never chosen; a mask that leaves fewer than topk is ignored; the tap and the mask are put away
+  { auto prof = [&](const std::vector<char>* al) { ExpertProfile p; p.init(c.experts, c.topk); std::vector<int> seq(c.ctx + 1); MoeAllowScope sc(al); for (int win = 0; win < 10; win++) { for (int k = 0; k <= c.ctx; k++) seq[k] = (unsigned char)text[win * 100 + k]; p.add_window(m, seq.data(), c.ctx); } return p; };
+    const std::vector<char> only013 = {1, 0, 1, 1}, one = {1, 0, 0, 0}; const ExpertProfile all = prof(nullptr), masked = prof(&only013), ignored = prof(&one);
+    CHECK(masked.slots[1] == 0 && masked.slots[0] > 0 && masked.slots[2] > 0 && masked.slots[3] > 0); CHECK(masked.total == all.total);   // (the same number of slots: they went elsewhere)
+    CHECK(ignored.slots == all.slots); CHECK(moe_allow() == nullptr); }
+  // part "router", and the cycle: experts by day, router then base by night; the spine's time moves only when the spine is trained
+  { Config m2 = c; CHECK(islands::part_has("router", "l0.router") && !islands::part_has("router", "l0.e1.w1") && !islands::part_has("router", "tok_emb") && islands::valid_part(m2, "router") && !islands::valid_part(Config(), "router"));
+    bool night = false; islands::WorkPlan cy(m2, "cycle"); cy.night = [&] { return night; }; long u = 0; for (int i = 0; i < 6; i++) { const std::string p = cy.assign(u); CHECK(p[0] == 'e'); } CHECK(cy.spine() == 0);
+    cy.credit("e0", 100); CHECK(cy.spine() == 0); night = true; CHECK(cy.assign(u) == "router"); CHECK(cy.assign(u) == "base"); cy.credit("router", 50); CHECK(cy.spine() > 1700000000LL); night = false; CHECK(cy.assign(u)[0] == 'e'); }
+  // expert dropout while training: deterministic, finite, and an island of expert 1 never masks expert 1
+  { std::string text2; for (int i = 0; i < 4000; i++) text2 += (char)('a' + (i * 5 + i / 3) % 26); auto run = [&](float dr) { islands::IslandCore core; std::string e2; if (!core.init("256 32 2 2 24 " + ffs(c), "", text2, "x", e2)) return std::string("init");
+      std::map<std::string, std::vector<float>> w0; for (auto& sp : model_specs(c)) { w0[sp.name].assign(spec_numel(sp), 0.f); init_tensor(c, sp.name, w0[sp.name].data(), w0[sp.name].size(), 3, 0.08f); }
+      core.set_weights(islands::pack_weights(c, [&](const std::string& n) { return (const float*)w0.at(n).data(); })); core.set_work("e1", 2); core.expert_dropout = dr; const float l = core.train(6, 4, 3e-3f); if (!std::isfinite(l)) return std::string("nan"); return core.delta(false); };
+    const std::string a = run(0.5f), b = run(0.5f), n0 = run(0.f); CHECK(a != "nan" && a != "init" && a == b); CHECK(n0 != a); }
   printf("%d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }

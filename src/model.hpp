@@ -180,6 +180,10 @@ inline float g_moe_aux = 0.01f;   // weight of the load-balancing term (Switch T
 // How many token slots every expert of every block has taken since this program started (training and serving): what the owner looks at to see whether the router keeps the experts balanced (`ctl experts`).
 struct MoeStats { std::mutex mu; std::map<int, std::vector<uint64_t>> slots; };
 inline MoeStats& moe_stats() { static MoeStats s; return s; }
+// ALLOWED EXPERTS: a mask on the router (thread-local, set for the duration of one computation): a masked expert is never chosen - its logit is -infinity - as if the model had fewer experts. Used while training (EXPERT DROPOUT: so that a model
+// copes when an expert is missing) and while serving (a request that needs only some experts: the nodes that hold the others are not asked). The mask is ignored unless it leaves at least topk experts.
+inline const std::vector<char>*& moe_allow() { static thread_local const std::vector<char>* m = nullptr; return m; }
+struct MoeAllowScope { const std::vector<char>* prev; explicit MoeAllowScope(const std::vector<char>* m) : prev(moe_allow()) { moe_allow() = m; } ~MoeAllowScope() { moe_allow() = prev; } };
 // A tap on the router (the expert profile, src/expert_profile.hpp): called with the block, the number of rows and the routing of them after every router decision. Null (the normal case): nothing happens.
 inline std::function<void(int layer, int rows, const std::vector<int>& idx, int topk)>*& moe_tap() { static std::function<void(int, int, const std::vector<int>&, int)>* t = nullptr; return t; }
 // What the backward pass needs from the forward pass of the experts of one block (one sequence). Rows of the block's input are routed; each expert computes the rows that chose it, as ONE matrix product.
@@ -197,6 +201,7 @@ inline void moe_rows_from(const Config& c, int R, MoeAct& m) {
 inline void moe_front(const Config& c, const LayerW& w, const float* xn2, int R, MoeAct& m) {
   const int d = c.d, E = c.experts, K = c.topk;
   m.logits.resize((size_t)R * E); sgemm(xn2, w.router, m.logits.data(), R, E, d);
+  if (const std::vector<char>* al = moe_allow()) { int n = 0; for (int e = 0; e < E && e < (int)al->size(); e++) n += (*al)[e] ? 1 : 0; if ((int)al->size() == E && n >= K) for (int r = 0; r < R; r++) for (int e = 0; e < E; e++) if (!(*al)[e]) m.logits[(size_t)r * E + e] = -1e30f; }
   m.idx.resize((size_t)R * K); m.gate.resize((size_t)R * K);
   for (int r = 0; r < R; r++) moe_route(&m.logits[(size_t)r * E], E, K, &m.idx[(size_t)r * K], &m.gate[(size_t)r * K]);
   moe_rows_from(c, R, m);
