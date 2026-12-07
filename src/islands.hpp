@@ -7,7 +7,7 @@
 // Protocol (over the secure channel, src/secure.hpp; the island checks the coordinator's key if it is given one):
 //   ISLAND HELLO <id>                      -> OK <vocab d layers heads ctx ff> <version>   payload: the tokenizer (empty: byte-level)
 //   ISLAND PULL                            -> OK <version>                                  payload: every tensor, float32, in model_specs order
-//   ISLAND PUSH <base version> <f32|q8> <tokens>  payload: base - theta per tensor   -> OK <new version> <staleness> <scale>
+//   ISLAND PUSH <base version> f32 <tokens>   (float32 only: a coordinator refuses q8, which older versions sent - int8 is for inference only)  payload: base - theta per tensor   -> OK <new version> <staleness> <scale>
 // An arrival is applied AS IT ARRIVES with weight 1/N / (1 + staleness)^alpha (staleness: how many outer steps happened since the weights it started from were pulled). Every arrival is logged.
 #pragma once
 #include <condition_variable>
@@ -54,7 +54,7 @@ class Coordinator {
   Coordinator(Config c, Getter weights, int islands, float outer_lr, float momentum, float alpha, std::string tokenizer = "")
       : c_(c), w_(std::move(weights)), n_((float)std::max(1, islands)), lr_(outer_lr), mom_(momentum), alpha_(alpha), tok_(std::move(tokenizer)) { for (auto& s : model_specs(c_)) v_[s.name].assign(spec_numel(s), 0.f); }
   long max_stale = 0;   // an arrival that started from weights more than this many outer steps old is refused (the island pulls again): 0 = no limit
-  std::set<std::string> allow; bool allow_any = false, allow_web = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
+  std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
   long version() { std::lock_guard<std::mutex> lk(mu_); return version_; }
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
   double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
@@ -68,7 +68,7 @@ class Coordinator {
     if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); return "OK " + std::to_string(version_); }
     if (cmd == "PUSH") {
       long base = -1; std::string fmt; double tokens = 0; is >> base >> fmt >> tokens; Tensors d;
-      if (fmt != "f32" && fmt != "q8") return "ERR format: f32 or q8";
+      if (fmt != "f32" && !(fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       if (!decode_delta(c_, payload, fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model";
       std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
@@ -98,13 +98,13 @@ inline long replay_arrivals(Coordinator& co, const std::string& dir, std::string
   namespace fs = std::filesystem; std::map<long, std::pair<long, std::string>> by_arrival;   // arrival -> (base, format)
   std::error_code ec; for (auto& e : fs::directory_iterator(dir, ec)) { const std::string n = e.path().filename().string(); long a = 0, b = 0; char f[8] = {0}; if (sscanf(n.c_str(), "delta-%ld-%ld-%3[a-z0-9].bin", &a, &b, f) == 3) by_arrival[a] = {b, f}; }
   if (by_arrival.empty()) { err = "no delta-*.bin files in " + dir; return 0; }
-  const bool was = co.allow_any; co.allow_any = true; long applied = 0;
+  const bool was = co.allow_any, was8 = co.allow_q8; co.allow_any = true; co.allow_q8 = true; long applied = 0;
   for (auto& [a, bf] : by_arrival) {
     if (a != co.version() + 1) { err = "arrival " + std::to_string(a) + " follows version " + std::to_string(co.version()) + ": the log has a gap"; break; }
     std::ifstream f(dir + "/delta-" + std::to_string(a) + "-" + std::to_string(bf.first) + "-" + bf.second + ".bin", std::ios::binary); std::string pl((std::istreambuf_iterator<char>(f)), {}), out;
     const std::string r = co.handle("ISLAND PUSH " + std::to_string(bf.first) + " " + bf.second + " 0", pl, "replay", out); if (r.rfind("OK", 0) != 0) { err = "arrival " + std::to_string(a) + ": " + r; break; } applied++;
   }
-  co.allow_any = was; return applied;
+  co.allow_any = was; co.allow_q8 = was8; return applied;
 }
 
 // ---- the front of the outer step at the shard holders ---------------------------------------------------------------------------------------------------------------------------------------------------
@@ -114,7 +114,7 @@ inline long replay_arrivals(Coordinator& co, const std::string& dir, std::string
 class HolderFront : public OuterFeed {
  public:
   HolderFront(Config c, std::string tokenizer, std::function<bool(std::string&)> pull) : c_(c), tok_(std::move(tokenizer)), pull_(std::move(pull)) {}
-  std::set<std::string> allow; bool allow_any = false, allow_web = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
+  std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
   // BATCHING (many helpers, e.g. browsers): arrivals that come within window_s of each other (or until `expect()` helpers have all sent theirs) are combined into ONE outer step: their pseudo-gradients, each weighted by its
   // staleness, are averaged over max(batch, expect()) - the number of helpers that share a round - so that ten helpers move the model by their mean and not ten times as far, and the holders commit once, not ten times.
   double window_s = 0; size_t max_batch = 64; float alpha = 0.5f; long max_stale = 0; std::function<int()> expect;
@@ -153,7 +153,7 @@ class HolderFront : public OuterFeed {
     }
     if (cmd == "PUSH") {
       auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens; p->a.payload = payload; p->a.peer = peer;
-      if (p->a.fmt != "f32" && p->a.fmt != "q8") return "ERR format: f32 or q8";
+      if (p->a.fmt != "f32" && !(p->a.fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d)) return "ERR the pseudo-gradient has the wrong size for this model"; }
       std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
       if (!cv_.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return p->done || stopping_; })) return "ERR timeout: the swarm did not apply the arrival in time";
@@ -209,7 +209,7 @@ class HolderFront : public OuterFeed {
 
 // ---- an island ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 struct IslandOpts {
-  std::string host = "127.0.0.1", id = "island", data, coordinator_key; int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = true;
+  std::string host = "127.0.0.1", id = "island", data, coordinator_key; int port = 7200, local_steps = 25, rounds = 0 /* 0: until stopped */, batch = 4, delay_ms = 0, io_ms = 600000; float lr = 3e-3f; bool q8 = false;   /* never on its own: updates are float32 (int8 is for inference only) */
   std::function<void(const std::string&)> say = [](const std::string&) {}; const std::atomic<bool>* stop = nullptr;
 };
 // Trains until `rounds` are done (or stop). Returns the number of rounds pushed, -1 on a failure to reach the coordinator.

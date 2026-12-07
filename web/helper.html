@@ -54,8 +54,8 @@ async function run(m) {
     const t0 = performance.now(); const p = await call(b + '/h/pull' + q, { method: 'POST' }); if (!p.line.startsWith('OK')) { say('waiting: ' + p.line); await new Promise(r => setTimeout(r, 5000)); n--; continue; }
     const ver = parseInt(p.line.slice(3)); put(p.body); if (ex.hc_set_weights(p.body.length) !== 0) throw new Error('weights: ' + cstr(ex.hc_error()));
     const loss = ex.hc_train(m.steps, m.batch, m.lr); if (Number.isNaN(loss)) throw new Error('training: ' + cstr(ex.hc_error()));
-    const len = ex.hc_delta(1); if (len < 0) throw new Error('delta: ' + cstr(ex.hc_error())); const d = new Uint8Array(ex.memory.buffer, ex.hc_out(), len).slice();
-    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'q8', 'X-Tokens': String(m.steps * m.batch * ctx), 'X-Loss': String(loss) }, body: d }); const ans = new TextDecoder().decode(r.body);
+    const len = ex.hc_delta(0); if (len < 0) throw new Error('delta: ' + cstr(ex.hc_error())); const d = new Uint8Array(ex.memory.buffer, ex.hc_out(), len).slice();
+    const r = await call(b + '/h/push' + q, { method: 'POST', headers: { 'X-Base': String(ver), 'X-Fmt': 'f32', 'X-Tokens': String(m.steps * m.batch * ctx), 'X-Loss': String(loss) }, body: d }); const ans = new TextDecoder().decode(r.body);
     if (ans.startsWith('ERR too fast')) { await new Promise(r => setTimeout(r, 3000)); continue; }
     if (ans.startsWith('ERR stale')) { say('round ' + n + ' was too old (others were faster); pulling the newest'); continue; }
     if (!ans.startsWith('OK')) { say('round ' + n + ': ' + ans); await new Promise(r => setTimeout(r, 3000)); continue; }

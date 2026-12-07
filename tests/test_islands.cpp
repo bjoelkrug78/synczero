@@ -44,7 +44,7 @@ int main() {
     const double before = loss_of(g, text, text.size() * 9 / 10);
     islands::Coordinator co(c, [&](const std::string& n) { return g.get(n); }, 2, 1.0f, 0.5f, 0.5f); co.allow_any = true;
     const int ls = net::listen_on("127.0.0.1", 0), port = net::bound_port(ls); std::atomic<bool> stop{false}; std::thread srv([&] { islands::run_server(co, ls, stop); });
-    std::vector<std::thread> th; std::atomic<int> rounds{0}; for (int i = 0; i < 2; i++) th.emplace_back([&, i] { islands::IslandOpts o; o.port = port; o.id = "island" + std::to_string(i); o.data = "/tmp/islands_text.txt"; o.local_steps = 15; o.rounds = 4; o.batch = 4; o.delay_ms = i * 30; o.q8 = i == 0; rounds += islands::run_island(o); });
+    std::vector<std::thread> th; std::atomic<int> rounds{0}; for (int i = 0; i < 2; i++) th.emplace_back([&, i] { islands::IslandOpts o; o.port = port; o.id = "island" + std::to_string(i); o.data = "/tmp/islands_text.txt"; o.local_steps = 15; o.rounds = 4; o.batch = 4; o.delay_ms = i * 30; rounds += islands::run_island(o); });
     for (auto& t : th) t.join(); stop = true; srv.join(); sock::close(ls);
     const double after = loss_of(g, text, text.size() * 9 / 10); printf("  held-out loss %.3f -> %.3f after %ld arrivals (%.0f tokens)\n", before, after, co.arrivals(), co.tokens());
     CHECK(rounds == 8); CHECK(co.arrivals() == 8 && co.version() == 8); CHECK(after < before - 0.3); }
@@ -54,8 +54,8 @@ int main() {
     islands::Coordinator co(c, [&](const std::string& n) { return live.get(n); }, 3, 0.9f, 0.6f, 0.5f); co.allow_any = true; co.max_stale = 2; co.delta_dir = dir; std::string out; int refused = 0, accepted = 0;
     for (int k = 0; k < 8; k++) {   // arrivals from different bases: some are too old (the limit is 2 outer steps)
       Mem th(c); th.w = start.w; for (auto& [n, v] : th.w) for (auto& x : v) x += (float)((int)(gg() % 201) - 100) / 3000.f;
-      const long base = std::max(0L, co.version() - (k % 4)); const std::string d = islands::encode_delta(c, [&](const std::string& n) { return (const float*)start.get(n); }, [&](const std::string& n) { return (const float*)th.get(n); }, k % 2 == 0);
-      const std::string r = co.handle("ISLAND PUSH " + std::to_string(base) + (k % 2 == 0 ? " q8 " : " f32 ") + "100", d, "", out); if (r.rfind("ERR stale", 0) == 0) refused++; else if (r.rfind("OK", 0) == 0) accepted++; }
+      const long base = std::max(0L, co.version() - (k % 4)); const std::string d = islands::encode_delta(c, [&](const std::string& n) { return (const float*)start.get(n); }, [&](const std::string& n) { return (const float*)th.get(n); }, false);
+      const std::string r = co.handle("ISLAND PUSH " + std::to_string(base) + " f32 " + "100", d, "", out); if (r.rfind("ERR stale", 0) == 0) refused++; else if (r.rfind("OK", 0) == 0) accepted++; }
     CHECK(refused >= 1 && accepted >= 4 && co.arrivals() == accepted);   // (refused ones change nothing and are not logged)
     islands::Coordinator co2(c, [&](const std::string& n) { return rep.get(n); }, 3, 0.9f, 0.6f, 0.5f); co2.max_stale = 2; std::string err; const long n = islands::replay_arrivals(co2, dir, err);
     CHECK(err.empty() && n == accepted && co2.version() == co.version());

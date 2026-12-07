@@ -40,19 +40,20 @@ int main(int argc, char** argv) {
   double first = 0; bool ok = true;
   for (int round = 0; round < 3; round++) {
     const Resp p = http(port, "POST", "/h/pull", "", "X-Code: sesame\r\n"); CHECK(p.code == 200 && p.line.rfind("OK ", 0) == 0); const long ver = atol(p.line.c_str() + 3); ok &= core.set_weights(p.body);
-    const float loss = core.train(5, 4, 3e-3f); if (round == 0) first = loss; const std::string d = core.delta(true);
-    const Resp r = http(port, "POST", "/h/push?code=sesame", d, "X-Base: " + std::to_string(ver) + "\r\nX-Fmt: q8\r\nX-Tokens: 480\r\n"); CHECK(r.body.rfind("OK ", 0) == 0);
+    const float loss = core.train(5, 4, 3e-3f); if (round == 0) first = loss; const std::string d = core.delta(false);
+    const Resp r = http(port, "POST", "/h/push?code=sesame", d, "X-Base: " + std::to_string(ver) + "\r\nX-Fmt: f32\r\nX-Tokens: 480\r\n"); CHECK(r.body.rfind("OK ", 0) == 0);
   }
   CHECK(ok); CHECK(co.version() == 3 && co.arrivals() == 3); (void)first;
-  CHECK(http(port, "POST", "/h/push?code=sesame", "junk", "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n").body.rfind("ERR", 0) == 0);   // not an update
+  CHECK(http(port, "POST", "/h/push?code=sesame", "junk", "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n").body.rfind("ERR", 0) == 0);   // not an update
   // an update far larger than the others (a poisoned one): after enough normal ones it is refused and the model does not move
-  for (int i = 0; i < 3; i++) { const Resp p = http(port, "POST", "/h/pull?code=sesame"); core.set_weights(p.body); core.train(5, 4, 3e-3f); http(port, "POST", "/h/push?code=sesame", core.delta(true), "X-Base: " + std::to_string(atol(p.line.c_str() + 3)) + "\r\nX-Fmt: q8\r\nX-Tokens: 480\r\n"); }
+  for (int i = 0; i < 3; i++) { const Resp p = http(port, "POST", "/h/pull?code=sesame"); core.set_weights(p.body); core.train(5, 4, 3e-3f); http(port, "POST", "/h/push?code=sesame", core.delta(false), "X-Base: " + std::to_string(atol(p.line.c_str() + 3)) + "\r\nX-Fmt: f32\r\nX-Tokens: 480\r\n"); }
   { const Resp p = http(port, "POST", "/h/pull?code=sesame"); islands::Tensors big; CHECK(islands::decode_delta(c, core.delta(false), false, big)); for (auto& kv : big) for (auto& x : kv.second) x *= 1000.f;
     std::string pl; { std::map<std::string, std::vector<float>> z = big; pl = islands::pack_weights(c, [&](const std::string& n) { return (const float*)z.at(n).data(); }); }
     const long before = co.version(); const Resp r = http(port, "POST", "/h/push?code=sesame", pl, "X-Base: " + std::to_string(atol(p.line.c_str() + 3)) + "\r\nX-Fmt: f32\r\nX-Tokens: 480\r\n"); CHECK(r.body.rfind("ERR refused", 0) == 0); CHECK(co.version() == before); }
   // rate limit: two pushes within the gap from one address
   { islands::WebDoorOpts o2 = o; o2.min_push_gap_s = 30; const int l2 = net::listen_on("127.0.0.1", 0); const int p2 = net::bound_port(l2); std::atomic<bool> st2{false}; islands::WebDoor<islands::Coordinator> d2(co, o2); std::thread s2([&] { d2.run(l2, st2); });
-    const std::string d = core.delta(true); const Resp a = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n"); const Resp b = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n"); (void)a; CHECK(b.code == 429);
+    const std::string d = core.delta(false); const Resp a = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); const Resp b = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); (void)a; CHECK(b.code == 429);
     st2 = true; s2.join(); sock::close(l2); }
+  { const Resp r = http(port, "POST", "/h/push?code=sesame", core.delta(true), "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n"); CHECK(r.body.rfind("ERR format: float32 only", 0) == 0); }   // int8 updates are refused: int8 is for inference only
   stop = true; srv.join(); sock::close(ls); printf("%d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }
