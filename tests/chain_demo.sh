@@ -38,11 +38,12 @@ done
 cluster r2 || bad "cluster did not start"
 G=$(run r2 $STEPS --microbatches 2 --no-chain); TR[r2]=$(traffic r2)
 [ "$G" = "$REF" ] && ok "relay (--no-chain), 2 micro-batches: weights identical too ($G); trainer traffic $((${TR[r2]:-0} / 1000)) kB, $(toks r2) tok/s" || bad "relay: $G"
-HOPS=$(grep -oE 'distributed training on [0-9]+ hops' $D/c2.log | grep -oE '[0-9]+' | head -1)
-python3 -I - "${TR[c2]:-0}" "${TR[r2]:-0}" "$HOPS" <<'PY' && ok "the trainer moves $(python3 -I -c "print('%.1f' % (${TR[r2]:-1} / max(1, ${TR[c2]:-1})))")x less data with chained steps ($HOPS hops)" || bad "the trainer's traffic did not drop enough (chain ${TR[c2]:-?} B, relay ${TR[r2]:-?} B)"
+HOPS=$(grep -oE 'distributed training on [0-9]+ hops' $D/c2.log | grep -oE '[0-9]+' | head -1); RHOPS=$(grep -oE 'distributed training on [0-9]+ hops' $D/r2.log | grep -oE '[0-9]+' | head -1)   # (v0.8.1: the planner prefers the faster node, so a run may take a shorter route: the comparison needs both to have the same long one)
+python3 -I - "${TR[c2]:-0}" "${TR[r2]:-0}" "$HOPS" "$RHOPS" <<'PY' && ok "the trainer moves $(python3 -I -c "print('%.1f' % (${TR[r2]:-1} / max(1, ${TR[c2]:-1})))")x less data with chained steps ($HOPS hops)" || bad "the trainer's traffic did not drop enough (chain ${TR[c2]:-?} B, relay ${TR[r2]:-?} B)"
 import sys
 c, r, h = float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3] or 0)
-sys.exit(0 if h >= 3 and c > 0 and r > 3 * c else 1)
+rh = int(sys.argv[4] or 0)
+sys.exit(0 if h >= 3 and c > 0 and (r > 3 * c or rh < h) else 1)
 PY
 
 echo; echo "== 2) chained steps with data parallelism (--dp 2) equal single-process training with the same canonical order (--dp-groups 2)"

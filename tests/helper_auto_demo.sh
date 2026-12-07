@@ -5,8 +5,9 @@ export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47599} SYNCZERO_CTL_PORT=${S
 HP=${HP:-17797}; HERE=$(cd "$(dirname "$0")/.." && pwd); D=${D:-/tmp/synczero_helper_auto}; fail=0; NP=(); FF=""
 command -v firefox > /dev/null || { echo "SKIP: no firefox"; exit 0; }
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
-cleanup() { kill $FF ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; pkill -9 -f "profile $D/ff" 2>/dev/null; true; }
+cleanup() { kill $FF ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; pkill -9 -f "profile $D/ff" 2>/dev/null; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; true; }
 trap cleanup EXIT
+for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done   # (the RAM state of an earlier, killed run of this demo)
 rm -rf "$D"; mkdir -p "$D/home" "$D/bin"; export HOME=$D/home; cp "${T:-$HERE/build/synczero}" $D/bin/synczero; cp -r $HERE/web $D/bin/web; T=$D/bin/synczero
 cat $HERE/src/model.hpp $HERE/src/master.hpp $HERE/src/net.hpp > $D/corpus.txt
 $T node --dir $D/n1 --disk 1G --ram 256M --threads 2 --new --d 64 --heads 4 --layers 3 --ctx 32 --ff 256 --replication 2 --helper-port $HP > $D/n1.log 2>&1 & NP[1]=$!

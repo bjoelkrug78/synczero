@@ -535,6 +535,7 @@ class Worker {
     if (h != door_hold_.load()) { door_hold_ = h; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), h ? "a browser helper is here: the swarm's own training steps aside for it" : "no browser helper any more: the swarm's own training goes on"); fflush(stderr); }
     return h;
   }
+  bool swarm_ready_for_door(std::string& why) { std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) { why = "no leader"; return false; } try { return Json::parse(net::http_call(http, "GET", "/status")).get("health").s != "red"; } catch (std::exception& e) { why = e.what(); return false; } }
   void supervise_door() {
     if (o_.helper_port <= 0 || getenv("SYNCZERO_NO_HELPERS")) return;
     std::thread([this] {
@@ -549,7 +550,8 @@ class Worker {
         const std::string exe = os::exe_path(); if (exe.empty()) continue; const std::string web = fs::path(exe).parent_path().string() + "/web";
         if (!fs::exists(web + "/helper.html") || !fs::exists(web + "/helper.wasm")) { if (!noted) { noted = true; fprintf(stderr, "[worker %s] no browser-helper page next to the program (%s/helper.html): browsers cannot help here (the release packages contain it)\n", net::disp(o_.name).c_str(), web.c_str()); } continue; }
         std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
-        std::vector<std::string> v = {"synczero", "islands", "serve", "--at-holders", "--lazy", "--master", http, "--owner-key", okey, "--web-port", std::to_string(o_.helper_port), "--web-dir", web, "--port", "0", "--islands", "2", "--publish-every", "5", "--dir", o_.dir + "/helperdoor"}; if (const char* e = getenv("SYNCZERO_HELPER_IDLE_S")) { v.push_back("--idle-s"); v.push_back(e); }
+        { std::string why; if (!swarm_ready_for_door(why)) { next_try = now_s() + 5; continue; } }   // (the door reads the model's shape from the swarm: only when the model is whole)
+        std::vector<std::string> v = {"synczero", "islands", "serve", "--at-holders", "--lazy", "--master", http, "--owner-key", okey, "--web-port", std::to_string(o_.helper_port), "--web-dir", web, "--port", "0", "--islands", "2", "--publish-every", "2", "--dir", o_.dir + "/helperdoor"}; if (const char* e = getenv("SYNCZERO_HELPER_IDLE_S")) { v.push_back("--idle-s"); v.push_back(e); }
         const pid_t pid = (pid_t)os::spawn(exe, v, {o_.dir + "/helperdoor.log", true}); if (pid <= 0) { next_try = now_s() + 30; continue; }
         door_pid_ = pid; started = now_s(); fprintf(stderr, "[worker %s] browser helpers are welcome: open http://THIS-COMPUTER:%d/helper in a browser on this network (log: %s/helperdoor.log)\n", net::disp(o_.name).c_str(), o_.helper_port, o_.dir.c_str()); fflush(stderr);
       }

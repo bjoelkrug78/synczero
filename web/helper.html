@@ -22,7 +22,7 @@ label{display:flex;justify-content:space-between;gap:10px;align-items:center}inp
 <div class="card"><div class="k" style="margin-bottom:6px">Your contribution</div><div class="grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Tokens you trained</div><div class="v" id="mytok">0</div></div><div><div class="k">All-time (this browser)</div><div class="v" id="alltok">0</div></div><div><div class="k">Share of the network</div><div class="v" id="share">-</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
 <div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div></div>
 <div class="card"><p class="mut" style="margin-bottom:8px">For a phone: keep this page open and in front, the screen on, on the charger and on Wi-Fi (a round downloads the model and uploads a small update). A locked screen pauses the training. The screen is held awake where the browser allows it (needs https).</p>
-<label>Training steps per round <input id="steps" type="number" min="1" max="200" value="10"></label></div>
+<label>Training steps per round <input id="steps" type="number" min="1" max="500" value="10"></label></div>
 <div class="card"><pre id="log"></pre></div>
 </main>
 <script>
@@ -88,9 +88,10 @@ $('go').onclick = () => {
   const blob = new Blob([WORKER], { type: 'text/javascript' }); worker = new Worker(URL.createObjectURL(blob)); rounds = 0; sessionTokens = 0; $('rounds').textContent = 0; t0 = Date.now();
   worker.onmessage = e => { const m = e.data; if (m.t === 'log') log(m.msg); else if (m.t === 'fatal') { log('STOPPED: ' + m.msg); stop('Stopped: ' + m.msg); } else if (m.t === 'round') { rounds = m.n; sessionTokens += m.tokens; try { localStorage.setItem('synczero_tokens', String(mine() + m.tokens)); } catch (e) {} showMine(sessionTokens); $('rounds').textContent = m.n; $('loss').textContent = m.loss.toFixed(3); $('ms').textContent = (m.ms / 1000).toFixed(1) + 's'; $('state').textContent = 'Helping. Last answer: ' + m.ans; log('round ' + m.n + ': loss ' + m.loss.toFixed(3) + ' -> ' + m.ans); } };
   worker.onerror = e => { log('error: ' + e.message); stop('Stopped: ' + e.message); };
-  worker.postMessage({ base: location.origin, code, steps: Math.max(1, Math.min(200, +$('steps').value || 10)), batch: 4, lr: 3e-3 });
+  worker.postMessage({ base: location.origin, code, steps: Math.max(1, Math.min(500, +$('steps').value || 10)), batch: 4, lr: 3e-3 });
   $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
 };
 </script></body></html>
 <script>stats(); setInterval(stats, 5000);</script>
+<script>{ const st = new URLSearchParams(location.search).get('steps'); if (st) $('steps').value = st; }</script>
 <script>if (new URLSearchParams(location.search).get('auto')) setTimeout(() => $('go').click(), 300);</script>

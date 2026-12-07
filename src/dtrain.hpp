@@ -658,10 +658,10 @@ class DistTrainer {
     gn = 0; outer_idle_ = false; OuterArrival a;
     for (;;) {
       for (;;) { if (g_stop.load()) { outer_idle_ = true; return 0; } if (o_.outer->next(a, 200)) break; }
-      const long stale = (long)step - 1 - a.base;
-      if (a.base < 0 || a.base > (long)step - 1) { o_.outer->refused(a, "unknown base version"); continue; }
-      if (o_.outer_p.max_stale > 0 && stale > o_.outer_p.max_stale) { o_.outer->refused(a, "your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(o_.outer_p.max_stale) + "): pull again"); continue; }
-      const float scale = (1.f / (float)std::max(1, o_.outer_p.islands)) * islands::stale_weight(stale, o_.outer_p.alpha);
+      const long stale = a.weighted ? 0 : (long)step - 1 - a.base;
+      if (!a.weighted && (a.base < 0 || a.base > (long)step - 1)) { o_.outer->refused(a, "unknown base version"); continue; }
+      if (!a.weighted && o_.outer_p.max_stale > 0 && stale > o_.outer_p.max_stale) { o_.outer->refused(a, "your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(o_.outer_p.max_stale) + "): pull again"); continue; }
+      const float scale = a.weighted ? 1.f : (1.f / (float)std::max(1, o_.outer_p.islands)) * islands::stale_weight(stale, o_.outer_p.alpha);
       for (int attempt = 0;; attempt++) {
         try { outer_try(step, a, scale); break; }
         catch (FatalStep& e) { o_.outer->failed(a, e.what()); throw; }

@@ -782,6 +782,7 @@ static int cmd_islands_serve_holders() {
   front.allow_any = has_flag("--allow-any"); front.max_arrivals = max_arrivals; front.delta_dir = opt("--keep-deltas", ""); if (!front.delta_dir.empty()) std::filesystem::create_directories(front.delta_dir);
   front.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
   front.on_done = [] { DistTrainer::request_stop(); };
+  front.window_s = optd("--batch-window", has_flag("--lazy") ? 3.0 : 0.0); front.alpha = (float)optd("--stale-alpha", 0.5); front.max_stale = (long)optd("--max-stale", 0);   // (batching: see HolderFront; the browser door uses it by default)
   const int ls = net::listen_on(opt("--host", "0.0.0.0"), port); if (ls < 0) { perror("islands: listen"); return 1; }
   printf("[islands] listening on port %d; coordinator key %s (islands pass it as --coordinator-key)\n", net::bound_port(ls), ok->pk_hex().c_str());
   if (!front.allow_any && front.allow.empty()) printf("[islands] nobody is allowed yet: an island prints its key when it starts; add it with --allow KEY (or --allow-any on a network you trust)\n");
@@ -793,6 +794,7 @@ static int cmd_islands_serve_holders() {
     wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd); else wo.text_fn = [http] { return swarm_text_slice(http, 2u << 20); };
     wo.trainer_running = [&] { return trainer_up.load(); };
     wo.nodes_fn = [http] { Json st = Json::parse(http_call(http, "GET", "/status")); std::string o = "["; for (auto& n : st.get("nodes").a) { if (n.get("lat").is_null() || n.get("lon").is_null() || (n.get("lat").num() == 0 && n.get("lon").num() == 0 && n.get("place").s.empty())) continue; char b[64]; snprintf(b, sizeof b, "%s{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"", o.size() > 1 ? "," : "", n.get("lat").num(), n.get("lon").num()); std::string pl = n.get("place").s; for (auto& c : pl) if (c == '"' || c == '\\' || (unsigned char)c < 32) c = ' '; o += b + pl + "\"}"; } return o + "]"; };
+    front.expect = [&door] { return door ? door->active_helpers() : 1; };
     front.allow_web = true; door = std::make_unique<islands::WebDoor<islands::HolderFront>>(front, wo); web_ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7300));
     if (web_ls < 0) { perror("islands: web port"); return 1; }
     printf("[islands] the browser helper page is on port %d: open http://THIS-COMPUTER:%d/helper%s in a browser (page files from %s; %zu bytes of training text)\n", net::bound_port(web_ls), net::bound_port(web_ls), wo.code.empty() ? "" : ("?code=" + wo.code).c_str(), wo.dir.c_str(), wo.text.size()); fflush(stdout);

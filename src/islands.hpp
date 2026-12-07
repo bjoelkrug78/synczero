@@ -35,7 +35,7 @@ namespace swarm::islands {
 // A standing run in OUTER mode takes no corpus and computes no gradient: every step is the next ARRIVAL of an island - its pseudo-gradient, split by shard and staged on the shard's holders (OUTERSTAGE: the Nesterov step
 // with its momentum in the shard's .opt), committed with the same TCOMMIT as training. So it has the lease on the training mode, the working state in the workers' RAM, snapshots (the model is served at the last one),
 // repair of a torn commit and recovery after a change of leader - all of the trainer's. The island front (src/islands.hpp, HolderFront) is where arrivals come from and replies go to.
-struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; };
+struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
 struct OuterFeed {
   virtual ~OuterFeed() {}
   virtual bool next(OuterArrival& a, int wait_ms) = 0;                                                     // the next arrival, in the order they came (waits up to wait_ms)
@@ -115,6 +115,9 @@ class HolderFront : public OuterFeed {
  public:
   HolderFront(Config c, std::string tokenizer, std::function<bool(std::string&)> pull) : c_(c), tok_(std::move(tokenizer)), pull_(std::move(pull)) {}
   std::set<std::string> allow; bool allow_any = false, allow_web = false; std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
+  // BATCHING (many helpers, e.g. browsers): arrivals that come within window_s of each other (or until `expect()` helpers have all sent theirs) are combined into ONE outer step: their pseudo-gradients, each weighted by its
+  // staleness, are averaged over max(batch, expect()) - the number of helpers that share a round - so that ten helpers move the model by their mean and not ten times as far, and the holders commit once, not ten times.
+  double window_s = 0; size_t max_batch = 64; float alpha = 0.5f; long max_stale = 0; std::function<int()> expect;
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
   double tokens() { std::lock_guard<std::mutex> lk(mu_); return tokens_; }
   long version() { std::lock_guard<std::mutex> lk(mu_); return committed_; }
@@ -123,13 +126,13 @@ class HolderFront : public OuterFeed {
   // threads are detached and hold a reference to this object.
   void shutdown() {
     std::unique_lock<std::mutex> lk(mu_); stopping_ = true; const std::string why = "ERR stopping: the coordinator is ending; push to the next one";
-    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); }
+    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); } for (auto& p : curv_) { p->reply = why; p->done = true; } curv_.clear();
     cv_.notify_all(); cv_.wait_for(lk, std::chrono::seconds(15), [&] { return active_ == 0; });
   }
   // The trainer in outer mode is not running (it has not started yet, or has ended for lack of helpers): PULL and PUSH are answered "try again" instead of being queued, and what is queued is answered now.
   void set_open(bool open, const std::string& why = "ERR the trainer is not running: try again in a moment") {
     std::unique_lock<std::mutex> lk(mu_); open_ = open; if (open) return;
-    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); } cv_.notify_all();
+    for (auto& p : q_) { p->reply = why; p->done = true; } q_.clear(); if (cur_) { cur_->reply = why; cur_->done = true; cur_.reset(); } for (auto& p : curv_) { p->reply = why; p->done = true; } curv_.clear(); cv_.notify_all();
   }
   std::string handle(const std::string& line, const std::string& payload, const std::string& peer, std::string& out) {
     { std::lock_guard<std::mutex> lk(mu_); if (stopping_) { out.clear(); return "ERR stopping: the coordinator is ending; push to the next one"; } active_++; }
@@ -160,21 +163,47 @@ class HolderFront : public OuterFeed {
   }
  public:
   // OuterFeed (the trainer's side)
-  bool next(OuterArrival& a, int wait_ms) override { std::unique_lock<std::mutex> lk(mu_); if (!cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !q_.empty(); })) return false; cur_ = q_.front(); q_.pop_front(); a = cur_->a; return true; }
+  bool next(OuterArrival& a, int wait_ms) override {
+    std::unique_lock<std::mutex> lk(mu_); if (!cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !q_.empty(); })) return false;
+    if (window_s <= 0) { cur_ = q_.front(); q_.pop_front(); a = cur_->a; return true; }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds((long)(window_s * 1000));   // (collect: until the window is over, or everybody who is helping has sent theirs)
+    cv_.wait_until(lk, until, [&] { return stopping_ || q_.size() >= std::min(max_batch, (size_t)std::max(1, expect ? expect() : 1)); });
+    std::vector<std::shared_ptr<Pending>> take; while (!q_.empty() && take.size() < max_batch) { take.push_back(q_.front()); q_.pop_front(); }
+    const long cur = committed_; std::vector<std::shared_ptr<Pending>> keep; std::vector<float> sw;
+    for (auto& p : take) {
+      const long stale = cur - p->a.base;
+      if (p->a.base < 0 || p->a.base > cur) { p->reply = "ERR stale: unknown base version"; p->done = true; log("an arrival from " + p->a.peer.substr(0, 16) + " refused: its base " + std::to_string(p->a.base) + " is not a version of this run (now " + std::to_string(cur) + ")"); continue; }
+      if (max_stale > 0 && stale > max_stale) { p->reply = "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; p->done = true; continue; }
+      p->stale = stale; p->w = stale_weight(stale, alpha); keep.push_back(p); sw.push_back(p->w);
+    }
+    cv_.notify_all(); if (keep.empty()) return false;
+    const float N = (float)std::max<size_t>(keep.size(), (size_t)std::max(1, expect ? expect() : 1)); Tensors sum; double tok = 0; bool first = true;
+    for (size_t i = 0; i < keep.size(); i++) {
+      Tensors d; if (!decode_delta(c_, keep[i]->a.payload, keep[i]->a.fmt == "q8", d)) { keep[i]->reply = "ERR the pseudo-gradient has the wrong size"; keep[i]->done = true; keep[i] = nullptr; continue; }
+      const float f = sw[i] / N; if (first) { for (auto& kv : d) { auto& v = sum[kv.first]; v.assign(kv.second.size(), 0.f); } first = false; }
+      for (auto& kv : d) { auto& v = sum[kv.first]; for (size_t k = 0; k < v.size(); k++) v[k] += f * kv.second[k]; } tok += keep[i]->a.tokens; keep[i]->w = f;
+    }
+    curv_.clear(); for (auto& p : keep) if (p) curv_.push_back(p); if (curv_.empty()) return false;
+    std::string pl; for (auto& s : model_specs(c_)) pl.append((const char*)sum.at(s.name).data(), sum.at(s.name).size() * 4);
+    a = OuterArrival(); a.payload = std::move(pl); a.fmt = "f32"; a.base = cur; a.tokens = tok; a.weighted = true; a.peer = curv_.size() == 1 ? curv_[0]->a.peer : std::to_string(curv_.size()) + " helpers"; return true;
+  }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
-    std::lock_guard<std::mutex> lk(mu_); committed_ = version; arrivals_++; tokens_ += a.tokens;
-    char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
-    if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }
+    std::lock_guard<std::mutex> lk(mu_); committed_ = version; const long members = curv_.empty() ? 1 : (long)curv_.size(); arrivals_ += members; tokens_ += a.tokens;
+    char buf[200]; if (a.weighted) snprintf(buf, sizeof buf, "batch of %ld arrival(s) from %.16s (arrivals so far %ld): %.0f tokens -> version %ld", members, a.peer.c_str(), arrivals_, a.tokens, version); else snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
+    if (!delta_dir.empty() && !a.weighted) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }
     finish(std::string("OK ") + std::to_string(version) + " " + std::to_string(stale) + " " + std::to_string(scale));
     if (max_arrivals > 0 && arrivals_ >= max_arrivals && on_done) on_done();
   }
   void refused(const OuterArrival& a, const std::string& why) override { std::lock_guard<std::mutex> lk(mu_); log("arrival from " + a.peer.substr(0, 16) + " refused: " + why); finish("ERR stale: " + why); }
   void failed(const OuterArrival& a, const std::string& why) override { std::lock_guard<std::mutex> lk(mu_); log("arrival from " + a.peer.substr(0, 16) + " not applied: " + why); finish("ERR not applied: " + why); }
-  void snapshot(long step) override { std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) { start_ = step; committed_ = step; have_snap_ = true; } snap_ = step; }
+  void snapshot(long step) override { std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) { start_ = step; committed_ = step; have_snap_ = true; } snap_ = step; if (step > committed_) committed_ = step; }   // (a later run of the trainer, after the swarm trained by itself in between, starts at a higher step)
  private:
-  struct Pending { OuterArrival a; bool done = false; std::string reply; };
-  void finish(const std::string& r) { if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); } cv_.notify_all(); }
-  Config c_; std::string tok_; std::function<bool(std::string&)> pull_; std::mutex mu_; std::condition_variable cv_; std::deque<std::shared_ptr<Pending>> q_; std::shared_ptr<Pending> cur_;
+  struct Pending { OuterArrival a; bool done = false; std::string reply; long stale = 0; float w = 1.f; };
+  void finish(const std::string& r) {
+    if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); }
+    for (auto& p : curv_) { p->reply = r.rfind("OK ", 0) == 0 ? "OK " + std::to_string(committed_) + " " + std::to_string(p->stale) + " " + std::to_string(p->w) : r; p->done = true; } curv_.clear(); cv_.notify_all();
+  }
+  Config c_; std::string tok_; std::function<bool(std::string&)> pull_; std::mutex mu_; std::condition_variable cv_; std::deque<std::shared_ptr<Pending>> q_; std::shared_ptr<Pending> cur_; std::vector<std::shared_ptr<Pending>> curv_;
   std::string cache_; long cache_ver_ = -1, snap_ = 0, start_ = 0, committed_ = 0, arrivals_ = 0; bool have_snap_ = false, stopping_ = false, open_ = true; int active_ = 0; double tokens_ = 0;
 };
 

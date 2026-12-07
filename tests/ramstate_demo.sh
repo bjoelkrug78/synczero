@@ -22,7 +22,7 @@ start_cluster() {
   for i in 1 2 3 4; do worker $1 $i; done
   for i in $(seq 1 40); do [ "$($T ctl $M health 2>/dev/null)" = green ] && return 0; sleep 1; done; echo "cluster did not become green"; return 1
 }
-written() { local t=0; for p in ${WP[@]}; do t=$((t + $(awk '/^write_bytes/ {print $2}' /proc/$p/io 2>/dev/null || echo 0))); done; echo $t; }
+written() { sync; local t=0; for p in ${WP[@]}; do t=$((t + $(awk '/^write_bytes/ {print $2}' /proc/$p/io 2>/dev/null || echo 0))); done; echo $t; }
 DT() { $T dtrain --master $M --data $D/corpus.txt --batch $BATCH --lr 3e-3 --log-every 1 --snapshot-every $SNAP --steps ${STEPS_RUN:-$STEPS} "$@"; }
 pulled() { local d=$D/$1_pulled; rm -rf $d; $T pull $d --master $M > /dev/null 2>&1 && fp $d || echo "PULL-FAILED"; }
 steps_logged() { grep -c '^step .* loss' "$1" 2>/dev/null; }
