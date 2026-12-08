@@ -200,7 +200,7 @@ class Master {
   std::map<std::string, std::string> trainers_;                 // node id -> public key of a node the owner has allowed to train (replicated state; see auth.hpp)
   std::map<std::string, std::string> bound_pk_;                 // node id -> the public key it is bound to (first heartbeat wins; in the replicated state: nobody can take over an ID)
   std::map<std::string, std::pair<long, double>> known_;        // node id -> (first seen, availability) from the replicated state, so a new leader does not forget how long nodes have been around
-  bool lan_free_ = true;   // a request from a private network (the owner's phone on the home network) is not limited, like the operator on the leader's machine: `ctl budget lan-free off` makes it a browser like any other
+  bool lan_free_ = false, owner_free_ = false;   // a request from a private network (the owner's phone on the home network) is not limited, like the operator on the leader's machine: `ctl budget lan-free off` makes it a browser like any other
   AccountBook accounts_; bool accounts_loaded_ = false; double accounts_saved_ = 0;   // the token accounts (src/accounts.hpp)
   BudgetPolicy policy_; Ledger ledger_; Rates rates_; double peak_ = 0, rates_t_ = 0, save_t_ = 0; std::string host_node_; update::Manifest upd_; double avail_tau_s_ = 259200, avail_t_ = 0; std::string upd_grant_, upd_paused_, upd_waiting_; std::map<std::string, double> upd_inflight_; double upd_grant_t_ = 0, upd_since_ = 0; std::map<std::string, int> upd_grants_;   // upd_: the release the owner has put into the swarm; upd_grant_: the node that is installing it now
   // host_node_: the node whose child process this master is ("" = a dedicated master)
@@ -332,7 +332,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "lan_free " << (lan_free_ ? 1 : 0) << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; f << "corpus_cap " << corpus_cap_cfg_ << ' ' << retire_epochs_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "owner_free " << (owner_free_ ? 1 : 0) << "\n"; f << "lan_free " << (lan_free_ ? 1 : 0) << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; f << "corpus_cap " << corpus_cap_cfg_ << ' ' << retire_epochs_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -370,7 +370,7 @@ class Master {
       else if (k == "serve_experts") { f >> serve_experts_m_; }
       else if (k == "corpus_cap") { f >> corpus_cap_cfg_ >> retire_epochs_; }
       else if (k == "partver") { std::string pn; PartInfo pi; f >> pn >> pi.at >> pi.updates >> pi.tokens; if (!pn.empty()) part_info_[pn] = pi; }
-      else if (k == "lan_free") { int v = 1; f >> v; lan_free_ = v != 0; }
+      else if (k == "lan_free") { int v = 0; f >> v; lan_free_ = v != 0; } else if (k == "owner_free") { int v = 0; f >> v; owner_free_ = v != 0; }
       else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
       else if (k == "gateok") { long v = -1; f >> v; if (v >= 0) gate_ok_.insert(v); }
       else if (k == "gateres") { int ok = 0; f >> gate_res_.version >> ok >> gate_res_.f32 >> gate_res_.q8 >> gate_res_.gap >> gate_res_.at; gate_res_.ok = ok != 0; }
@@ -1048,7 +1048,7 @@ class Master {
     const bool loop = (peer.rfind("127.", 0) == 0 || (!peer.empty() && peer == get(":local"))) && (via.empty() || via.rfind("127.", 0) == 0);
     Asker a; a.key = peer;
     if (bearer.rfind("L1.", 0) == 0) {   // the owner's lease: the owner is not limited by a budget
-      std::string why; if (!owner_pk_.empty() && leases_.check(owner_pk_, std::set<std::string>(), bearer, why)) { a.kind = Who::Unlimited; a.key = "owner"; a.member = true; return a; }
+      std::string why; if (!owner_pk_.empty() && leases_.check(owner_pk_, std::set<std::string>(), bearer, why)) { a.kind = owner_free_ ? Who::Unlimited : Who::Node; a.key = owner_free_ || host_node_.empty() ? "owner" : host_node_; a.member = true; return a; }
       a.bad = true; a.why = owner_pk_.empty() ? "this swarm has no owner" : why; return a;
     }
     if (bearer.rfind("N1.", 0) == 0) {   // a node's token
@@ -1070,7 +1070,7 @@ class Master {
       if (auth::parse_assertion(asr, id, ts, sig)) { std::lock_guard<std::mutex> lk(mu_); auto it = bound_pk_.find(id); if (it != bound_pk_.end()) pk = it->second; running = node_running_locked(id); }
       if (!pk.empty() && running && std::labs(auth::unix_now() - ts) <= 60 && crypto::verify_hex(pk, auth::assertion_message(id, ts, conn), sig)) { a.kind = Who::Node; a.key = id; a.member = true; return a; }
     }
-    if (loop) { a.member = true; a.kind = Who::Unlimited; a.key = "local"; return a; }
+    if (loop) { a.member = true; a.kind = owner_free_ ? Who::Unlimited : Who::Node; a.key = owner_free_ || host_node_.empty() ? "local" : host_node_; return a; }
     if (lan_free_ && net::private_address(peer) && (via.empty() || net::private_address(via))) { a.member = true; a.kind = Who::Unlimited; a.key = "lan"; return a; }   // the owner's own network   // the operator of the machine that leads the swarm is not limited (nor is the owner)   // the machine that runs the leader: its own operator
     return a;   // not a member
   }
@@ -1097,9 +1097,9 @@ class Master {
     std::lock_guard<std::mutex> lk(mu_); BudgetPolicy q = policy_;
     if (!b.get("capacity").is_null()) q.capacity = b.get("capacity").num(); if (!b.get("train_reserve").is_null()) q.train_reserve = b.get("train_reserve").num();
     if (!b.get("burst_s").is_null()) q.burst_s = b.get("burst_s").num();
-    if (!b.get("ramp_s").is_null()) q.ramp_s = b.get("ramp_s").num(); if (!b.get("prompt_cost").is_null()) q.prompt_cost = b.get("prompt_cost").num(); if (!b.get("earn_rate").is_null()) q.earn_rate = b.get("earn_rate").num(); if (b.get("lan_free").t == Json::Bool) { lan_free_ = b.get("lan_free").b; dirty_ = true; }
+    if (!b.get("ramp_s").is_null()) q.ramp_s = b.get("ramp_s").num(); if (!b.get("prompt_cost").is_null()) q.prompt_cost = b.get("prompt_cost").num(); if (!b.get("earn_rate").is_null()) q.earn_rate = b.get("earn_rate").num(); if (b.get("lan_free").t == Json::Bool) { lan_free_ = b.get("lan_free").b; dirty_ = true; } if (b.get("owner_free").t == Json::Bool) { owner_free_ = b.get("owner_free").b; dirty_ = true; }
     q.clamp(); policy_ = q; dirty_ = true; rates_t_ = 0; update_budget_locked(); log("BUDGET policy: %s", policy_.line().c_str());
-    return Json::object().set("capacity", policy_.capacity).set("train_reserve", policy_.train_reserve).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("earn_rate", policy_.earn_rate).set("lan_free", lan_free_);
+    return Json::object().set("capacity", policy_.capacity).set("train_reserve", policy_.train_reserve).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("earn_rate", policy_.earn_rate).set("lan_free", lan_free_).set("owner_free", owner_free_);
   }
   // The owner says that the swarm trains by itself (POST /admin/intent {"on":true,"args":"--batch 8 --lr 3e-3"}) or no longer does ({"on":false}). It is part of the replicated state:
   // a node that holds the owner's key runs the trainer whenever the swarm is awake, also after everything was stopped and started again (docs/DESIGN.md, "A living model that hibernates").

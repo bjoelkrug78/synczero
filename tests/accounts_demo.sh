@@ -1,5 +1,5 @@
 #!/bin/bash
-# Token accounts: everybody who is not the owner, the leader's own machine or (by default) the private network starts at 0 tokens and must earn them.
+# Token accounts: everybody, owner and leader machine included (unless the owner turns owner-free on), starts at 0 tokens and must earn them.
 #   1) a browser identity (X-Swarm-Web) from another machine has no tokens: HTTP 402, /account shows 0
 #   2) the owner credits it: the question is answered, the balance drops by what was used (unused tokens come back)
 #   3) the leader's own machine and, with lan-free on, a private-network machine are not charged; with it off they are not exempt
@@ -41,7 +41,8 @@ if [ "$C" = 200 ] && [ "$B" -lt 500 ] && [ "$B" -gt 450 ]; then ok "answered, ba
 $T ctl $LEADER accounts 2>&1 | grep -q "web:$WID\|browser\|web" && ok "ctl accounts lists it" || bad "ctl accounts"
 
 echo; echo "== 3) the leader's own machine is free; lan-free on frees the private network"
-C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d "$(body 5)"); [ "$C" = 200 ] && ok "the leader's own machine, straight to the leader: HTTP 200" || bad "own machine HTTP $C"
+C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d "$(body 5)"); [ "$C" = 402 ] && ok "everybody pays, also the leader's own machine: HTTP 402 before it has earned" || bad "own machine HTTP $C"
+$T ctl $LEADER budget owner-free on > /dev/null 2>&1; C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d "$(body 5)"); [ "$C" = 200 ] && ok "owner-free on: the owner's machine is not charged: HTTP 200" || bad "owner-free HTTP $C"
 C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://127.0.0.1:$P1/v1/messages -d "$(body 5)"); [ "$C" = 402 ] && ok "through the node's own gateway the NODE pays, and it has earned nothing yet: HTTP 402" || bad "gateway HTTP $C"
 $T ctl $LEADER budget lan-free on > /dev/null 2>&1
 # (a private-network machine cannot be told from this machine on one computer: that case is checked by the owner on the real network)

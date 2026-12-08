@@ -1561,7 +1561,7 @@ int main(int argc, char** argv) {
         for (size_t i = k + 1; i + 1 < A.size(); i += 2) {
           const std::string key = A[i], v = A[i + 1]; const double num = v == "auto" ? 0 : atof(v.c_str()); any = true;
           if (key == "capacity") b.set("capacity", num); else if (key == "train-reserve") b.set("train_reserve", num);
-          else if (key == "burst") b.set("burst_s", num); else if (key == "ramp") b.set("ramp_s", num); else if (key == "prompt-cost") b.set("prompt_cost", num); else if (key == "earn-rate") b.set("earn_rate", num); else if (key == "lan-free") b.set("lan_free", v == "on" || v == "1" || v == "yes"); else { fprintf(stderr, "unknown budget setting '%s'\n", key.c_str()); return 2; }
+          else if (key == "burst") b.set("burst_s", num); else if (key == "ramp") b.set("ramp_s", num); else if (key == "prompt-cost") b.set("prompt_cost", num); else if (key == "earn-rate") b.set("earn_rate", num); else if (key == "owner-free") b.set("owner_free", v == "on" || v == "1" || v == "yes"); else if (key == "lan-free") b.set("lan_free", v == "on" || v == "1" || v == "yes"); else { fprintf(stderr, "unknown budget setting '%s'\n", key.c_str()); return 2; }
         }
         if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;

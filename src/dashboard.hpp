@@ -116,7 +116,7 @@ function render(s){
     $('trspark').innerHTML='<polyline fill="none" stroke="#d97706" stroke-opacity="0.3" stroke-width="1" points="'+raw+'"/><polyline fill="none" stroke="#d97706" stroke-width="2" points="'+trend+'"/>';$('trinfo').textContent='gradient norm '+(+tr.gnorm).toFixed(2)+' - lr '+(+tr.lr).toFixed(5)+' - '+(+tr.tok_s).toFixed(0)+' tok/s'}
   var bg=s.budget||{},bb=$('budget');bb.textContent='';
   if(bg.mode==='accounts'){
-    $('bsub').textContent='Everybody starts with 0 tokens. A node or browser earns '+(+bg.earn_rate).toFixed(2)+' token for every training token it contributes that the swarm uses; a question costs its answer length plus '+(+bg.prompt_cost).toFixed(2)+' per prompt token. '+bg.accounts+' accounts ('+bg.web_accounts+' browsers); earned '+bg.earned_total+', spent '+bg.spent_total+'. The owner and computers on the private network are free.';
+    $('bsub').textContent='Everybody starts with 0 tokens. A node or browser earns '+(+bg.earn_rate).toFixed(2)+' token for every training token it contributes that the swarm uses; a question costs its answer length plus '+(+bg.prompt_cost).toFixed(2)+' per prompt token. '+bg.accounts+' accounts ('+bg.web_accounts+' browsers); earned '+bg.earned_total+', spent '+bg.spent_total+'. Everybody pays, the owner too.';
     (bg.nodes||[]).forEach(function(x){var r=el('tr');td(r,(x.label||x.id)+(x.kind==='web'?' (browser)':''));td(r,(+x.balance).toFixed(0));td(r,(+x.earned).toFixed(0));td(r,(+x.spent).toFixed(0));td(r,String(x.packages||0));td(r,(x.requests||0)+' / '+(x.refused||0));bb.appendChild(r)});
     }
   var tb=$('nodes');tb.textContent='';

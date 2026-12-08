@@ -3,8 +3,8 @@
 **Tokens are earned.** The fair-use shares of tokens per second are gone. Every node and every browser starts at 0 tokens and earns them by helping to train: for each training token it contributes that the swarm integrates, it receives `earn-rate` (default 1.0) inference tokens. A question costs its answer length plus 0.25 per prompt token; what is not used is refunded. An empty account is refused with HTTP 402 (`insufficient_tokens`).
 - **Browsers keep their account.** The helper page keeps a random ID in the browser (localStorage) and sends it with every request; the account lives on the leader (`accounts.json`), so the same browser coming back days later has its tokens, and an account holding tokens is never dropped (only empty accounts idle for 90 days are). Clearing the browser's site data, or a private window, starts a new account at 0; `?id=...` on the helper link moves an account to another browser.
 - **The helper page has a question panel** that shows the balance and spends from it.
-- **The monitoring dashboard's chat panel works from anywhere** (it uses its own browser ID, so it needs tokens too unless the viewer is the owner or on the private network; `lan-free` is on by default).
-- Owner, the leader's own machine and, by default, the private network are not charged. `synczero ctl accounts [credit ID N] [--json]`, `ctl budget earn-rate F | prompt-cost F | lan-free on|off`.
+- **The monitoring dashboard's chat panel works from anywhere** (it uses its own browser ID, so it needs tokens too).
+- Everybody is charged, the owner and the leader's own machine too (they pay from the account of the node on that machine, which earns by training). `ctl budget owner-free on` and `lan-free on` switch the exemptions back on. `synczero ctl accounts [credit ID N] [--json]`, `ctl budget earn-rate F | prompt-cost F | lan-free on|off`.
 - Limits: updates forwarded by an aggregator credit the aggregator, not the browsers; nothing has run on the real Pi yet.
 
 ---
