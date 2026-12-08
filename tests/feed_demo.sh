@@ -67,6 +67,9 @@ echo "== 2) a second run goes on where the first stopped"
 $FEED --pieces 2 --once > $D/feed2.log 2>&1; RC=$?; $T data cat > $D/corpus2.txt 2>/dev/null; N2=$(grep -c "^<|endoftext|>$" $D/corpus2.txt)
 [ $RC = 0 ] && [ "$N2" -gt "$N1" ] && ok "two more pieces: $N1 -> $N2 documents" || bad "rc=$RC, documents $N1 -> $N2"
 DUP=$(grep -E "^(Article [0-9]+\.|Web page [0-9]+\.)" $D/corpus2.txt | sort | uniq -d | wc -l); [ "$DUP" = 0 ] && ok "no document twice" || bad "$DUP documents twice"
+echo "== a limit on the corpus in the swarm: it stops feeding while the swarm holds that much"
+B1=$(status | jget "d['data']['bytes']"); $FEED --max-swarm-corpus 100K --once > $D/feedcap.log 2>&1; RC=$?; B2=$(status | jget "d['data']['bytes']")
+[ $RC = 2 ] && [ "$B1" = "$B2" ] && grep -q "at its limit" $D/feedcap.log && ok "the swarm holds $B1 bytes, over the limit of 100K: nothing was fed (exit code 2: $(grep -m1 'at its limit' $D/feedcap.log | cut -c1-100))" || bad "limit: rc=$RC, $B1 -> $B2: $(tail -2 $D/feedcap.log | cut -c1-150)"
 echo "== 3) the swarm runs out of room: exit code 2, and what was not stored is not counted"
 $FEED --once > $D/feed3.log 2>&1; RC=$?
 $T data cat > $D/corpus3.txt 2>/dev/null; N3=$(grep -c "^<|endoftext|>$" $D/corpus3.txt); SD=$(python3 -I -c "import json; s=json.load(open('$D/feed.json'))['sources']; print(sum(v['docs'] for v in s.values()))")

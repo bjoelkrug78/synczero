@@ -83,7 +83,7 @@ struct WorkerOpts {
   bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
   double expert_profile_every_h = 24;   // on the seed, a swarm that has experts: every this many hours `synczero experts profile --post` says what each expert is expert in (the dashboard shows it, islands train experts on their chunks, the trainer splits an overloaded expert; 0 = never)
   double int8_gate_every_h = 24;   // the int8 quality gate on the seed (the node that holds the owner key): every this many hours it measures the int8 copy against the float32 model (--int8-gate-every; 0 = never)
-  bool feed = false; std::string feed_python, feed_piece = "64M";   // the seed feeds the swarm's corpus by itself (scripts/corpus_feed.py in the background; --feed, --feed-python, --feed-piece)
+  bool feed = false; std::string feed_python, feed_piece = "64M", feed_cap;   // feed_cap: the most text the swarm may hold (--feed-cap SIZE; "off" = no limit; empty = a fifth of the disk the nodes give, divided by the copies)   // the seed feeds the swarm's corpus by itself (scripts/corpus_feed.py in the background; --feed, --feed-python, --feed-piece)
   int helper_port = 7300;   // the browser-helper door (src/webdoor.hpp) on the node that holds the owner key: 0 = none (--helper-port); the page files are web/ next to the program
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
@@ -601,6 +601,7 @@ class Worker {
   void supervise_corpus_feed() {
     if (!o_.feed || getenv("SYNCZERO_NO_FEED")) return;
     std::thread([this] {
+      auto parse_size_bytes = [](const std::string& t) -> size_t { if (t.empty()) return 0; char* e = nullptr; const double v = strtod(t.c_str(), &e); size_t m = 1; if (e && *e) { switch (toupper(*e)) { case 'K': m = 1ull << 10; break; case 'M': m = 1ull << 20; break; case 'G': m = 1ull << 30; break; case 'T': m = 1ull << 40; break; default: break; } } return (size_t)(v * (double)m); };
       const std::string okey = o_.dir + "/owner.key", logf = o_.dir + "/feed.log"; double next_try = 0, backoff = 30;
       os::set_env("SYNCZERO_OWNER_KEY", okey.c_str());   // (the feeder runs `synczero data add`, which signs with the owner's key)
       for (;;) {
@@ -609,7 +610,9 @@ class Worker {
         std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
         const std::string script = seedup::find_script("corpus_feed.py"), exe = os::exe_path(); std::string py = o_.feed_python; if (py.empty()) { std::ifstream f(seeds::dir() + "/python"); std::getline(f, py); }
         if (script.empty() || py.empty() || exe.empty()) { fprintf(stderr, "[worker %s] the corpus feed cannot start: %s\n", net::disp(o_.name).c_str(), script.empty() ? "scripts/corpus_feed.py is not next to the program" : "no python with pyarrow (synczero seed sets it up)"); fflush(stderr); next_try = now_s() + 3600; continue; }
-        const long pid = os::spawn(py, {py, script, "--sources", seedup::feed_sources(), "--ratio", seedup::feed_ratio(), "--piece", o_.feed_piece, "--state", o_.dir + "/feed.json", "--work", o_.dir + "/feedwork", "--synczero", exe, "--master", http, "--chunk", "4M"}, {logf, true});
+        size_t cap = 0; if (o_.feed_cap != "off") { if (!o_.feed_cap.empty()) cap = parse_size_bytes(o_.feed_cap); else { try { const Json st = Json::parse(net::http_call(http, "GET", "/status")); const double q = st.get("network").get("disk_quota_bytes").num(), r = std::max(1.0, st.get("replication").num(1)); cap = q > 0 ? (size_t)(0.2 * q / r) : (size_t)50 << 30; } catch (std::exception&) { cap = (size_t)50 << 30; } } }
+        std::vector<std::string> fargs = {py, script, "--sources", seedup::feed_sources(), "--ratio", seedup::feed_ratio(), "--piece", o_.feed_piece, "--state", o_.dir + "/feed.json", "--work", o_.dir + "/feedwork", "--synczero", exe, "--master", http, "--chunk", "4M"}; if (cap) { fargs.push_back("--max-swarm-corpus"); fargs.push_back(std::to_string(cap)); }
+        const long pid = os::spawn(py, fargs, {logf, true});
         if (pid <= 0) { next_try = now_s() + 600; continue; } fprintf(stderr, "[worker %s] feeding the corpus: Wikipedia, FineWeb-Edu and Cosmopedia, piece by piece (log: %s)\n", net::disp(o_.name).c_str(), logf.c_str()); fflush(stderr);
         const double t0 = now_s(); int rc = -1; for (;;) { if (os::reap(pid, &rc)) break; { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) { os::stop(pid); return; } } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
         backoff = (now_s() - t0 > 600) ? 30 : std::min(1800.0, backoff * 2); next_try = now_s() + backoff; fprintf(stderr, "[worker %s] the corpus feed ended (exit %d); again in %.0f s\n", net::disp(o_.name).c_str(), rc, backoff); fflush(stderr);

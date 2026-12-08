@@ -3,7 +3,7 @@
 # applied to the swarm with 1 helper, then with K. (Compare helper_auto_demo.sh: one browser, the hand-over of the training.)
 # The browser helper by itself (docs/BROWSER-HELPER.md): the seed (the node with the owner's key) keeps the helper page open; the swarm trains by itself; when a BROWSER (headless Firefox) opens the page,
 # the swarm's own training steps aside and the browser's updates are applied by the shard holders; when the browser is gone the swarm's own training goes on. Needs firefox (skipped without).
-export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47599} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17799} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17798} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_INT8=1 SYNCZERO_HELPER_IDLE_S=25 K=${K:-4} SECS=${SECS:-8}
+unset SYNCZERO_NO_HELPERS; export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47599} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17799} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17798} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_INT8=1 SYNCZERO_HELPER_IDLE_S=25 K=${K:-4} SECS=${SECS:-8}
 HP=${HP:-17797}; HERE=$(cd "$(dirname "$0")/.." && pwd); D=${D:-/tmp/synczero_helper_auto}; fail=0; NP=(); FF=""
 command -v firefox > /dev/null || { echo "SKIP: no firefox"; exit 0; }
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
