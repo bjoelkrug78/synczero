@@ -291,9 +291,9 @@ class Worker {
   std::string loc_get() { std::lock_guard<std::mutex> lk(loc_mu_); return loc_token_; }
   void loc_auto() {   // no --location: ask the geo-IP service where this node's own internet connection is (the service sees the router's public address; nothing about the node is sent)
     if (loc_token_ != "-" || !geoip::enabled()) return;
-    std::thread([this] { for (int tries = 0; tries < 6; tries++) { geoip::Place p; try { p = geoip::parse(net::http_call(geoip::host(), "GET", "/json/?fields=status,lat,lon,city,countryCode")); } catch (std::exception&) {}
-      if (p.known) { char b[160]; snprintf(b, sizeof b, "%.1f,%.1f,%s", p.lat, p.lon, p.name.empty() ? "-" : p.name.c_str()); std::lock_guard<std::mutex> lk(loc_mu_); loc_token_ = b; return; }
-      for (int i = 0; i < 300; i++) std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach(); }
+    std::thread([this] { for (;;) { geoip::Place p; try { p = geoip::parse(net::http_call(geoip::host(), "GET", "/json/?fields=status,lat,lon,city,countryCode")); } catch (std::exception&) {}
+      int wait = 300; if (p.known) { char b[160]; snprintf(b, sizeof b, "%.1f,%.1f,%s", p.lat, p.lon, p.name.empty() ? "-" : p.name.c_str()); std::lock_guard<std::mutex> lk(loc_mu_); loc_token_ = b; wait = 3600; }
+      for (int i = 0; i < wait; i++) std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach(); }
   void note_once(const std::string& msg) { static std::mutex m; static std::map<std::string, double> seen; std::lock_guard<std::mutex> lk(m); const double t = now_s(); auto it = seen.find(msg); if (it != seen.end() && t - it->second < 600) return; seen[msg] = t; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), msg.c_str()); fflush(stderr); }
   void init_update() {
     loc_token_ = parse_location(o_.location); loc_auto(); upd_root_ = update::install_root(); const char* e = getenv("SYNCZERO_AUTOUPDATE");
