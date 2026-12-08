@@ -1232,8 +1232,8 @@ int main(int argc, char** argv) {
     std::string t; for (size_t i = 1; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { if (A[i] == "--threads" || A[i] == "--ram" || A[i] == "--disk" || A[i] == "--dir") i++; } else if (t.empty()) t = A[i]; }
     const bool helper_mode = A[0] == "helper"; A = quick_join(t, helper_mode); if (A.empty()) return 1;
   }
-  if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
-    const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
+  if (A.empty() || A[0] == "setup" || A[0].rfind("--", 0) == 0) {   // no command (flags such as --yes, --threads may be there): this is a node - start the one set up before, or find the swarm
+    const bool again = !A.empty() && A[0] == "setup"; std::vector<std::string> saved; std::string when;
     if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: synczero setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
     else if (!again) { A = auto_launch(os::is_tty(0)); if (A.empty()) return 1; }   // (nothing set up here: no questions - docs/ZERO-CONFIG.md; `synczero setup` asks them)
     else if (false) { fprintf(stderr, "synczero takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: synczero node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
