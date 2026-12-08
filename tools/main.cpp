@@ -1013,7 +1013,10 @@ static bool write_conf(const std::vector<std::string>& args) {
   std::error_code ec; std::filesystem::create_directories(auth::home_dir() + "/.synczero", ec); std::ofstream f(conf_path()); if (!f) return false;
   char when[40] = ""; time_t t = time(nullptr); struct tm tmv; if (os::local_time(t, &tmv)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tmv);
   f << "# synczero: the settings of this machine's node (made by `synczero setup`; `synczero` alone starts it, `synczero setup` asks again). One argument per line.\n# made " << when << "\n";
-  for (auto& a : args) f << a << "\n"; return (bool)f;
+  // (a path is saved ABSOLUTE: `synczero` alone must start the same node from any folder, not only from the one it was first started in)
+  static const std::set<std::string> kPathFlags = {"--dir", "--tokenizer", "--backup-dir", "--owner-key", "--ram-dir", "--feed-python"};
+  for (size_t i = 0; i < args.size(); i++) { std::string a = args[i]; if (i > 0 && kPathFlags.count(args[i - 1]) && !a.empty() && a.rfind("--", 0) != 0) { std::error_code e2; const std::filesystem::path ab = std::filesystem::absolute(a, e2); if (!e2) a = ab.lexically_normal().string(); } f << a << "\n"; }
+  return (bool)f;
 }
 static std::string line_of(const std::vector<std::string>& args) { std::string s = "synczero"; for (auto& a : args) s += " " + (a.find(' ') == std::string::npos ? a : "'" + a + "'"); return s; }
 
