@@ -17,7 +17,9 @@ echo "== train 40 steps at d=64"; DT --steps 40 > $D/t1.out 2>&1; L1=$(loss $D/t
 sleep 3; echo "== ctl grow $GROWARGS"; $T ctl $M grow $GROWARGS | tee $D/grow.out; grep -q "^grown" $D/grow.out || { echo "FAIL: the master did not grow the model"; exit 1; }
 green || { echo "FAIL: the grown swarm did not become green"; exit 1; }
 DD=$($T ctl $M status | grep -o "d [0-9]*," | head -1); echo "  model after: $($T ctl $M status | grep '^MODEL' | cut -c1-110)"
-A=$(curl -s -m 60 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d '{"max_tokens":20,"temperature":0,"messages":[{"role":"user","content":"The "}]}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d["content"][0]["text"]))' 2>/dev/null); echo "  the grown model answers ($A characters)"
+ask() { curl -s -m 60 localhost:${SYNCZERO_HTTP_PORT:-7080}/v1/messages -d '{"max_tokens":20,"temperature":0,"messages":[{"role":"user","content":"The "}]}' | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d["content"][0]["text"]))' 2>/dev/null; }
+A=0; for i in $(seq 1 30); do A=$(ask); [ "${A:-0}" -gt 0 ] 2>/dev/null && break; sleep 2; done   # (right after a growth the swarm may still be re-routing and repairing: up to a minute to answer)
+echo "  the grown model answers ($A characters)"
 echo "== train on to step 70 (the loss should carry on from $L1)"; DT --steps 70 > $D/t2.out 2>&1; L2=$(loss $D/t2.out 41); L3=$(loss $D/t2.out 70); echo "  step 41: $L2, step 70: $L3"
 python3 - "$L1" "$L2" "$L3" "$A" <<'PY'
 import sys; l1,l2,l3=map(float,sys.argv[1:4]); a=int(sys.argv[4] or 0)

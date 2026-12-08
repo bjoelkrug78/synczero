@@ -1,7 +1,7 @@
 #!/bin/bash
 # The int8 quality gate (docs/DAYNIGHT.md): with the gate on, an int8 copy is served only after `synczero int8 gate` measured it against its float32 original and approved it. A rejection (an impossible limit) keeps float32 serving; an
 # approval lets the complete int8 copy serve; `ctl int8gate` and /status say what was measured.
-export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47566} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17766} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17765} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_HELPERS=1
+unset SYNCZERO_NO_INT8; export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47566} SYNCZERO_CTL_PORT=${SYNCZERO_CTL_PORT:-17766} SYNCZERO_HTTP_PORT=${SYNCZERO_HTTP_PORT:-17765} SYNCZERO_NO_UPNP=1 SYNCZERO_NO_HELPERS=1
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/synczero_int8gate}; fail=0; NP=()
 ok() { echo "  $1"; }; bad() { echo "  FAIL: $1"; fail=1; }
 cleanup() { kill ${NP[@]} 2>/dev/null; sleep 1; for p in $(ps -eo pid,args | grep "[s]ynczero.* $D/" | awk '{print $1}'); do kill -9 $p 2>/dev/null; done; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; true; }

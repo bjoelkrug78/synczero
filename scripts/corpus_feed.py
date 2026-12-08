@@ -244,7 +244,7 @@ def main():
     ap.add_argument("--master", default="", help="HOST:PORT of the swarm's API, if it is not found by itself")
     ap.add_argument("--chunk", default="4M", help="chunk size of the corpus (default 4M)")
     ap.add_argument("--wait", type=int, default=600, help="seconds to wait when the swarm has no room, then try again (0: stop instead; default 600)")
-    ap.add_argument("--max-swarm-corpus", default="", help="do not feed while the corpus IN THE SWARM (everything in it, whoever put it there) is at least this big (e.g. 20G, or "auto": the limit the leader sets, `synczero ctl corpus`); it waits like for room (--wait), or stops with exit code 2 (--once). Default: no limit")
+    ap.add_argument("--max-swarm-corpus", default="", help="do not feed while the corpus IN THE SWARM (everything in it, whoever put it there) is at least this big (e.g. 20G, or 'auto': the limit the leader sets, `synczero ctl corpus`); it waits like for room (--wait), or stops with exit code 2 (--once). Default: no limit")
     ap.add_argument("--once", action="store_true", help="stop (exit code 2) when the swarm has no room, instead of waiting")
     ap.add_argument("--pieces", type=int, default=0, help="stop after this many pieces (default: go on)")
     ap.add_argument("--dry-run", action="store_true", help="only show the sources, their sizes and licenses")
