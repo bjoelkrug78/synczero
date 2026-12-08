@@ -247,6 +247,48 @@ class Master {
       for (size_t i = 0; i < 8 && i < j.get("hist").a.size(); i++) L.hist[i] = (unsigned)j.get("hist").a[i].num(); for (auto& e : j.get("hours").a) if (e.a.size() == 2) { const long long hid = (long long)e.a[0].num(); const int k = (int)(hid % 168); L.hour_id[k] = hid; L.hour_s[k] = (float)e.a[1].num(); }
       nledger_[id] = L; }   // (session_start stays 0: whoever is alive again counts as a new session - the leader was not there to see how the old one ended)
   }
+  // THE ROLLING CORPUS (docs/ZERO-CONFIG.md, "The corpus stays within its limit"): the corpus may not grow without end. The trainer reports which chunks it samples and how much (`data_used_`); when the corpus is over its limit the OLDEST
+  // chunks that the training has used enough - `retire_epochs_` times their size sampled, 2 by default - are taken out of the manifest (the nodes drop their copies after the usual grace); chunks that are not used up yet stay, and the
+  // feed waits while the corpus is at its limit. The limit: `ctl corpus limit SIZE|auto|off`; auto = a fifth of the disk the nodes give, divided by the copies.
+  std::map<std::string, double> data_used_; double corpus_cap_cfg_ = 0, retire_epochs_ = 2.0, retired_bytes_ = 0, used_saved_ = 0, retire_t_ = 0; long retired_chunks_ = 0; bool used_dirty_ = false, used_loaded_ = false;   // corpus_cap_cfg_: 0 auto, < 0 off, > 0 bytes
+  static double parse_bytes(const std::string& t) { if (t.empty()) return 0; char* e = nullptr; const double v = strtod(t.c_str(), &e); double m = 1; if (e && *e) { switch (toupper(*e)) { case 'K': m = 1024.0; break; case 'M': m = 1048576.0; break; case 'G': m = 1073741824.0; break; case 'T': m = 1099511627776.0; break; default: break; } } return v * m; }
+  double corpus_total_locked() const { double t = 0; for (auto& d : data_) t += (double)d.size; return t; }
+  double corpus_cap_locked() const {   // bytes of text the swarm may hold (0: no limit)
+    if (corpus_cap_cfg_ < 0) return 0; if (corpus_cap_cfg_ > 0) return corpus_cap_cfg_;
+    double q = 0; bool unlimited = false; for (auto& [nm, n] : nodes) if (alive(n)) { if (n.quota == 0) unlimited = true; q += (double)n.quota; }
+    return unlimited || q <= 0 ? 50.0 * 1073741824.0 : 0.2 * q / (double)std::max(1, R);
+  }
+  void retire_pass_locked() {
+    const double cap = corpus_cap_locked(); if (cap <= 0 || data_.empty()) return; double total = corpus_total_locked(); if (total <= cap) return; const double target = 0.9 * cap;
+    auto enough = [&](const std::string& n) { auto z = data_size_.find(n); auto u = data_used_.find(n); return z != data_size_.end() && u != data_used_.end() && u->second >= retire_epochs_ * (double)z->second; };
+    std::set<std::string> gone; std::set<size_t> gone_groups;
+    for (auto& d : data_) {
+      if (total <= target) break; if (gone.count(d.name)) continue; auto gi = group_of_.find(d.name);
+      if (gi == group_of_.end()) { if (enough(d.name)) { gone.insert(d.name); total -= (double)d.size; } continue; }
+      if (gone_groups.count(gi->second)) continue; const Group& g = groups_[gi->second]; bool all = true; for (int i = 0; i < g.k; i++) if (!enough(g.names[i])) all = false;   // (an erasure group goes whole or not at all)
+      if (all) { gone_groups.insert(gi->second); for (int i = 0; i < g.k; i++) { gone.insert(g.names[i]); total -= (double)data_size_[g.names[i]]; } }
+    }
+    if (gone.empty()) return; double bytes = 0; std::vector<data::Shard> keep; for (auto& d : data_) { if (gone.count(d.name)) bytes += (double)d.size; else keep.push_back(d); }
+    for (auto& n : gone) { data_size_.erase(n); data_used_.erase(n); lost_seen_.erase(n); }
+    if (!gone_groups.empty()) { std::vector<Group> ng; for (size_t i = 0; i < groups_.size(); i++) { if (gone_groups.count(i)) { for (size_t k = (size_t)groups_[i].k; k < groups_[i].names.size(); k++) { parity_.erase(groups_[i].names[k]); lost_seen_.erase(groups_[i].names[k]); } } else ng.push_back(groups_[i]); } groups_ = ng; }
+    data_ = keep; index_groups(); retired_bytes_ += bytes; retired_chunks_ += (long)gone.size(); used_dirty_ = true; dirty_ = true;
+    log("corpus: %zu chunk(s), %.1f MB, retired - the oldest ones the training has used (%.1f times their size) - to stay within the limit of %.1f MB; %zu chunks left", gone.size(), bytes / 1048576.0, retire_epochs_, cap / 1048576.0, data_.size());
+  }
+  void used_load_save_locked() {
+    if (!used_loaded_) { used_loaded_ = true; std::ifstream f(dir_ + "/data-used.json"); if (f) { std::string txt((std::istreambuf_iterator<char>(f)), {}); try { Json o = Json::parse(txt); for (auto& [n, v] : o.get("used").o) data_used_[n] = v.num(); retired_bytes_ = o.get("retired_bytes").num(); retired_chunks_ = (long)o.get("retired_chunks").num(); } catch (std::exception&) {} } }
+    if (used_dirty_ && now() - used_saved_ > 60) { used_saved_ = now(); used_dirty_ = false; Json u = Json::object(); for (auto& [n, v] : data_used_) if (data_size_.count(n)) u.set(n, std::round(v)); const std::string tmp = dir_ + "/data-used.json.tmp"; { std::ofstream f(tmp); f << Json::object().set("used", u).set("retired_bytes", retired_bytes_).set("retired_chunks", (double)retired_chunks_).dump(); } os::rename(tmp, dir_ + "/data-used.json"); }
+  }
+  Json corpus_json_locked() const {
+    double used = 0; for (auto& d : data_) { auto u = data_used_.find(d.name); if (u != data_used_.end()) used += u->second; } const double tot = corpus_total_locked();
+    return Json::object().set("cap_bytes", corpus_cap_locked()).set("cap_setting", corpus_cap_cfg_ < 0 ? "off" : corpus_cap_cfg_ == 0 ? "auto" : "set").set("retire_epochs", retire_epochs_).set("retired_chunks", (double)retired_chunks_).set("retired_bytes", retired_bytes_).set("used_epochs", tot > 0 ? std::round(used / tot * 1000) / 1000 : 0.0);
+  }
+  Json set_corpus(const Json& b) {   // POST /admin/corpus {"cap":"20G"|"auto"|"off", "epochs": 2}
+    std::lock_guard<std::mutex> lk(mu_);
+    if (b.get("cap").t == Json::Str) { const std::string c = b.get("cap").s; corpus_cap_cfg_ = c == "off" ? -1 : c == "auto" ? 0 : std::max(1.0, parse_bytes(c)); dirty_ = true; }
+    if (!b.get("epochs").is_null()) { retire_epochs_ = std::max(0.0, b.get("epochs").num()); dirty_ = true; }
+    if (b.get("now").b) retire_pass_locked();
+    return corpus_json_locked().set("ok", true);
+  }
   struct PartInfo { long long at = 0; long updates = 0; double tokens = 0; }; std::map<std::string, PartInfo> part_info_;   // per part (an expert "e3", "router", "base"): when it was last trained, how many updates and tokens so far - each expert has its own version
   int serve_experts_m_ = 0; std::map<int, std::vector<float>> tok_table_;   // GATEWAY: with serve_experts_m_ > 0 a request is answered with the experts its prompt needs most (from the profile's token table), the others are not asked
   std::string expertmap_; Json expert_summary_;   // what each expert is expert in (synczero experts profile --post): the whole map (which chunks go to which expert) and a short summary for the status
@@ -287,7 +329,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; f << "corpus_cap " << corpus_cap_cfg_ << ' ' << retire_epochs_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -323,6 +365,7 @@ class Master {
       else if (k == "dsource") { std::string rest; std::getline(f, rest); const size_t a = rest.find_first_not_of(' '); if (a != std::string::npos && rest.size() - a < 16384) sources_.push_back(rest.substr(a)); }
       else if (k == "budget") { std::string ignored; std::getline(f, ignored); }   // (the policy of older states had a guest share: ignored, the default applies)
       else if (k == "serve_experts") { f >> serve_experts_m_; }
+      else if (k == "corpus_cap") { f >> corpus_cap_cfg_ >> retire_epochs_; }
       else if (k == "partver") { std::string pn; PartInfo pi; f >> pn >> pi.at >> pi.updates >> pi.tokens; if (!pn.empty()) part_info_[pn] = pi; }
       else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
       else if (k == "gateok") { long v = -1; f >> v; if (v >= 0) gate_ok_.insert(v); }
@@ -475,7 +518,7 @@ class Master {
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
       const double adt = std::min(30.0, std::max(0.0, t - avail_t_)); avail_t_ = t;   // (seconds since the last pass; a long stall of the leader must not count as an absence of everyone)
       for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) * std::min(1.0, adt / avail_tau_s_); ledger_note(nm, n, a, adt); }   // availability: a three-day moving average of "was there" in real time (SYNCZERO_TEST_AVAIL_TAU_S shortens it for tests)
-      if (!ledger_loaded_) { ledger_loaded_ = true; ledger_load(); } ledger_save();
+      if (!ledger_loaded_) { ledger_loaded_ = true; ledger_load(); } ledger_save(); used_load_save_locked(); if (t - retire_t_ > 30) { retire_t_ = t; retire_pass_locked(); }
       update_epoch_locked();
       std::map<std::string, int> planned; int pending = 0;
       // AUTOMATIC REPLICATION (v0.8.1; `ctl replication auto [MAX]`, on by default, saved with the swarm): while the swarm is small, every node that can hold the WHOLE model comfortably (three times its size - weights and
@@ -791,6 +834,7 @@ class Master {
   Json parts_json() { Json a = Json::array(); for (auto& [name, p] : part_info_) a.push(Json::object().set("part", name).set("at", (double)p.at).set("updates", (double)p.updates).set("tokens", p.tokens)); return a; }
   void set_serve_experts(int m) { std::lock_guard<std::mutex> lk(mu_); if (m < 0) m = 0; if (m != serve_experts_m_) { serve_experts_m_ = m; dirty_ = true; log("serving with %s", m ? ("the " + std::to_string(m) + " experts a prompt needs most (the others are not asked)").c_str() : "all experts"); } }
   int serve_experts() { std::lock_guard<std::mutex> lk(mu_); return serve_experts_m_; }
+  Json corpus_set(const Json& b) { return set_corpus(b); }
   std::string nodes_ledger() { return ledger_all().dump(); }
   std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); load_tok_table_locked(j); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
@@ -809,7 +853,8 @@ class Master {
   bool forgive(const std::string& id) { std::lock_guard<std::mutex> lk(mu_); std::string hit; for (auto& d : distrust_) if (d == id || d.rfind(id, 0) == 0) { hit = d; break; } if (hit.empty()) return false; distrust_.erase(hit); auto it = nodes.find(hit); if (it != nodes.end()) it->second.distrusted = false; dirty_ = true; log("node %s is trusted again (the owner forgave it)", net::disp(hit).c_str()); return true; }
   bool maintenance() const { return maintenance_.load(); }
   void train_report(const Json& j) {
-    training_beat_ = now(); if (j.get("keepalive").b) return;   // (a trainer says that it is alive, also while one step takes long)
+    training_beat_ = now(); if (j.get("keepalive").b) return;
+    if (!j.get("used").o.empty()) { std::lock_guard<std::mutex> lk2(mu_); for (auto& [n, v] : j.get("used").o) if (data_size_.count(n)) data_used_[n] += v.num(); used_dirty_ = true; }   // (which chunks of the corpus the training sampled, and how many bytes of each)   // (a trainer says that it is alive, also while one step takes long)
     std::lock_guard<std::mutex> lk(trmu_); int step = (int)j.get("step").num();
     if (step <= train_.step) train_.hist.clear();   // a new run (or a redone step) starts the curve again
     train_.active = j.get("active").b; if (!j.get("trainer").s.empty()) train_.trainer = j.get("trainer").s; train_.step = step; train_.steps = (int)j.get("steps").num(); train_.loss = j.get("loss").num(); train_.gnorm = j.get("gnorm").num();
@@ -1446,7 +1491,7 @@ class Master {
       bj.set("capacity", rates_.total).set("capacity_estimated", rates_.estimated).set("train_reserve", policy_.train_reserve).set("serve_capacity", rates_.serve)
         .set("sum_of_budgets", rates_.sum()).set("load", ledger_.load_rate_now(now())).set("burst_s", policy_.burst_s).set("ramp_s", policy_.ramp_s).set("prompt_cost", policy_.prompt_cost).set("nodes", nl); }
     size_t data_total = 0; for (auto& d : data_) data_total += d.size;
-    Json dj = Json::object(); dj.set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans).set("heartbeats", (long)inv_hellos_.load()).set("full_lists", (long)inv_fulls_.load()).set("erasure_groups", groups_.size()).set("parity_bytes", dstats_.parity_bytes).set("rebuilding", dstats_.rebuilding);
+    Json dj = Json::object(); dj.set("corpus", corpus_json_locked()).set("shards", data_.size()).set("bytes", data_total).set("copies_min", dstats_.min_copies).set("under_replicated", dstats_.under).set("lost", dstats_.lost).set("orphans", dstats_.orphans).set("heartbeats", (long)inv_hellos_.load()).set("full_lists", (long)inv_fulls_.load()).set("erasure_groups", groups_.size()).set("parity_bytes", dstats_.parity_bytes).set("rebuilding", dstats_.rebuilding);
     { size_t stored = 0; for (auto& [x, n] : nodes) if (alive(n)) for (auto& [dn, sz] : n.data) stored += sz; dj.set("stored_bytes", stored).set("cooling", cool_).set("cooling_running", cooling_.load()); if (!groups_.empty()) dj.set("erasure_k", groups_[0].k).set("erasure_m", groups_[0].m); }
     { Json srcs = Json::array(); for (auto& s : sources_) srcs.push(Json::parse(s)); dj.set("sources", srcs); }
     any_deg |= dstats_.under > 0 || dstats_.lost > 0;   // a corpus that is not fully replicated is a degraded swarm
@@ -1528,6 +1573,7 @@ class DistBackend : public Backend {
       return true;
     }
     if (method == "POST" && path == "/admin/int8gate") { try { int c2 = 200; Json r = m_.set_gate(Json::parse(body), c2); code = c2; out = r.dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/corpus") { try { out = m_.corpus_set(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/partver") { try { out = m_.part_update(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/expertmap") { int c2 = 200; Json r = m_.set_expertmap(body, c2); code = c2; out = r.dump(); return true; }
     if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); if (!b.get("experts").is_null()) m_.set_serve_experts((int)b.get("experts").num()); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }

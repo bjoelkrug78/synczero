@@ -40,16 +40,17 @@ SOURCES = {
 NO_ROOM = ("no live node has room", "quota exceeded", "no room")
 
 
-def swarm_corpus_bytes(args):
-    """How much text the swarm holds now (its status, from the leader's API at --master); None if it cannot be asked."""
+def swarm_corpus_info(args):
+    """(how much text the swarm holds now, the limit the leader sets for it (0: none)) from the leader's status at --master; (None, 0) if it cannot be asked."""
     import urllib.request
     if not args.master:
-        return None
+        return None, 0
     try:
         with urllib.request.urlopen("http://%s/status" % args.master, timeout=10) as r:
-            return int(json.loads(r.read().decode())["data"]["bytes"])
+            d = json.loads(r.read().decode())["data"]
+            return int(d["bytes"]), int(d.get("corpus", {}).get("cap_bytes", 0))
     except Exception:
-        return None
+        return None, 0
 
 
 def log(msg):
@@ -171,7 +172,6 @@ def run(args):
     if args.dry_run:
         return 0
     max_corpus = hf.size_arg(args.max_corpus) if args.max_corpus else 0
-    swarm_cap = hf.size_arg(args.max_swarm_corpus) if args.max_swarm_corpus else 0
     piece_bytes = hf.size_arg(args.piece)
     work = args.work or os.path.join(os.path.dirname(os.path.abspath(args.state)), "feed-work")
     pieces_done = 0
@@ -185,9 +185,10 @@ def run(args):
             return 0
         if args.pieces and pieces_done >= args.pieces:
             return 0
-        if swarm_cap:
-            have = swarm_corpus_bytes(args)
-            if have is not None and have >= swarm_cap:
+        if args.max_swarm_corpus:
+            have, leader_cap = swarm_corpus_info(args)
+            swarm_cap = leader_cap if args.max_swarm_corpus == "auto" else hf.size_arg(args.max_swarm_corpus)
+            if swarm_cap and have is not None and have >= swarm_cap:
                 log("the corpus in the swarm is at its limit (%s of %s): not feeding" % (hf.human(have), hf.human(swarm_cap)))
                 if args.once or args.wait <= 0:
                     return 2
@@ -243,7 +244,7 @@ def main():
     ap.add_argument("--master", default="", help="HOST:PORT of the swarm's API, if it is not found by itself")
     ap.add_argument("--chunk", default="4M", help="chunk size of the corpus (default 4M)")
     ap.add_argument("--wait", type=int, default=600, help="seconds to wait when the swarm has no room, then try again (0: stop instead; default 600)")
-    ap.add_argument("--max-swarm-corpus", default="", help="do not feed while the corpus IN THE SWARM (everything in it, whoever put it there) is at least this big (e.g. 20G); it waits like for room (--wait), or stops with exit code 2 (--once). Default: no limit")
+    ap.add_argument("--max-swarm-corpus", default="", help="do not feed while the corpus IN THE SWARM (everything in it, whoever put it there) is at least this big (e.g. 20G, or "auto": the limit the leader sets, `synczero ctl corpus`); it waits like for room (--wait), or stops with exit code 2 (--once). Default: no limit")
     ap.add_argument("--once", action="store_true", help="stop (exit code 2) when the swarm has no room, instead of waiting")
     ap.add_argument("--pieces", type=int, default=0, help="stop after this many pieces (default: go on)")
     ap.add_argument("--dry-run", action="store_true", help="only show the sources, their sizes and licenses")

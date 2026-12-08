@@ -415,9 +415,11 @@ class DistTrainer {
     paced_s_ += wait;
   }
   double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
+  std::map<std::string, double> used_;   // the bytes of each corpus chunk this run has sampled since the last report: the leader retires chunks the training has used up (the rolling corpus)
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active, long tokens_per_step = 0) {   // progress for `ctl status` and the dashboard (best effort)
     char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f,\"tps\":%ld}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s, tokens_per_step);
-    try { auth::admin_call(o_.master, "/admin/train", b); } catch (...) {}
+    std::string body = b; if (!used_.empty()) { body.pop_back(); body += ",\"used\":{"; bool first = true; for (auto& [n, v] : used_) { char u[64]; snprintf(u, sizeof u, "%s\"%s\":%.0f", first ? "" : ",", n.c_str(), v); body += u; first = false; } body += "}}"; used_.clear(); }
+    try { auth::admin_call(o_.master, "/admin/train", body); } catch (...) {}
   }
   // The calls that switch the leader's mode (and release it again) must not be lost: tried up to three times, half a second apart (a leader that is busy answers 503, or not at all, for a moment).
   std::string admin_retry(const char* path, const std::string& body) {
@@ -728,7 +730,7 @@ class DistTrainer {
     if (swarm_data_) {
       const size_t span = tok_ ? (size_t)bpe::span_bytes(T) : (size_t)T + 1;   // the bytes of the corpus a window needs: for tokens, a span the first hop tokenizes (it starts one byte early)
       const auto starts = tok_ ? sample_starts_span(ntr, span, B, o_.seed, step, 1) : sample_starts(ntr, T, B, o_.seed, step); std::vector<std::vector<data::Segment>> segs(B); std::set<std::string> names;
-      for (int b = 0; b < B; b++) { segs[b] = layout_.cut(tok_ ? starts[b] - 1 : starts[b], span); if (segs[b].empty()) throw std::runtime_error("a training window lies outside the corpus"); for (auto& sg : segs[b]) names.insert(sg.shard); }
+      for (int b = 0; b < B; b++) { segs[b] = layout_.cut(tok_ ? starts[b] - 1 : starts[b], span); if (segs[b].empty()) throw std::runtime_error("a training window lies outside the corpus"); for (auto& sg : segs[b]) { names.insert(sg.shard); used_[sg.shard] += (double)sg.len; } }
       const auto holders = holders_of(names);
       for (int b = 0; b < B; b++) for (auto& sg : segs[b]) { auto it = holders.find(sg.shard); if (it != holders.end()) sg.holders = it->second; }
       if (o_.chain) for (int b = 0; b < B; b++) windows.push_back(data::encode_window(segs[b]));
