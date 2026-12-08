@@ -23,6 +23,7 @@ namespace swarm::islands {
 struct WebDoorOpts {
   std::string dir = "web", text, code; size_t max_body = 128u << 20, text_bytes = 2u << 20; int max_conn_per_ip = 24; double min_push_gap_s = 2.0; int outlier_x = 5; double active_s = 90;   // a helper counts as present for active_s seconds after its last hello, pull or push
   std::function<std::string(const std::string& part)> text_fn;   // where the training text comes from when `text` is empty: for a part ("all", "e3": the chunks that go to expert 3), cached 10 minutes
+  std::function<std::string(const std::string& method, const std::string& path, const std::string& body, const std::string& web_id)> leader_fn;   // the leader's API on behalf of a browser account (its questions, its balance)
   std::function<std::string()> nodes_fn;   // the swarm's nodes that say where they are, as a JSON array [{"lat":..,"lon":..,"place":..}] (rounded places only; no addresses)
   std::function<bool()> trainer_running;   // is the outer-step trainer running (shown in /h/stats; the node that supervises this process reads it)
   std::function<void(const std::string&)> log = [](const std::string&) {};
@@ -43,7 +44,7 @@ template <class H> class WebDoor {
     }
   }
  private:
-  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_, seen_; std::map<std::string, std::pair<std::string, double>> text_cache_; std::string nodes_cache_ = "[]"; double nodes_at_ = -1e9; std::vector<double> norms_; std::deque<float> loss_;   // loss_: what the helpers say their training loss was, in the order their updates were accepted (display only)
+  H& h_; WebDoorOpts o_; std::mutex mu_; std::map<std::string, int> conn_; std::map<std::string, double> last_push_, seen_, last_ask_; std::map<std::string, std::pair<std::string, double>> text_cache_; std::string nodes_cache_ = "[]"; double nodes_at_ = -1e9; std::vector<double> norms_; std::deque<float> loss_;   // loss_: what the helpers say their training loss was, in the order their updates were accepted (display only)
   static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
   static std::string file(const std::string& p) { std::ifstream f(p, std::ios::binary); return std::string((std::istreambuf_iterator<char>(f)), {}); }
   static bool reply(int fd, int code, const std::string& body, const std::string& type = "text/plain; charset=utf-8", const std::string& extra = "") {
@@ -68,8 +69,14 @@ template <class H> class WebDoor {
     if (method == "GET" && path == "/h/stats") return void(reply(fd, 200, stats(), "application/json"));   // (public: numbers only, to show on the page)
     std::string code = header("x-code"); if (code.empty()) { const size_t p = query.find("code="); if (p != std::string::npos) { code = query.substr(p + 5); code = code.substr(0, code.find('&')); } }
     if (!o_.code.empty() && code != o_.code) return void(reply(fd, 403, "this helper page needs its code (open the link you were given)"));
-    std::string out; const std::string who = "web:" + peer;
+    std::string out; std::string wid = header("x-id"); if (!net::valid_web_id(wid)) { wid.clear(); for (char c : peer) wid += c == '.' ? '-' : c; wid = "ip-" + wid; }   // (a browser tells its account ID; without one the address stands in)
+    const std::string who = "web:" + wid;
     if (path == "/h/hello" || path == "/h/pull" || path == "/h/push") { std::lock_guard<std::mutex> lk(mu_); seen_[peer] = now_s(); if (seen_.size() > 5000) seen_.clear(); }
+    if (path == "/h/account" && o_.leader_fn) { std::string r; try { r = o_.leader_fn("GET", "/account", "", wid); } catch (std::exception& e) { r = std::string("{\"error\":\"") + e.what() + "\"}"; } return void(reply(fd, 200, r, "application/json")); }
+    if (path == "/h/ask" && method == "POST" && o_.leader_fn) {   // a question to the model, paid from this browser's account (the leader charges "web:ID")
+      if (body.size() > 16384) return void(reply(fd, 413, "{\"error\":\"too long\"}", "application/json"));
+      { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); auto it = last_ask_.find(peer); if (it != last_ask_.end() && t - it->second < 1.0) return void(reply(fd, 429, "{\"error\":\"one question at a time\"}", "application/json")); last_ask_[peer] = t; if (last_ask_.size() > 5000) last_ask_.clear(); }
+      std::string r; try { r = o_.leader_fn("POST", "/v1/messages", body, wid); } catch (std::exception& e) { r = std::string("{\"error\":\"") + e.what() + "\"}"; } return void(reply(fd, 200, r, "application/json")); }
     if (path == "/h/hello") { const std::string r = h_.handle("ISLAND HELLO web-" + peer, "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
     if (path == "/h/pull") { const std::string r = h_.handle("ISLAND PULL", "", who, out); return void(reply(fd, 200, out, "application/octet-stream", "X-Line: " + clean(r) + "\r\n")); }
     if (path == "/h/text") { std::string t = o_.text; const size_t pp = query.find("part="); std::string part = pp == std::string::npos ? "all" : query.substr(pp + 5, query.find('&', pp) == std::string::npos ? std::string::npos : query.find('&', pp) - pp - 5); if (!valid_part(h_.config(), part)) part = "all";

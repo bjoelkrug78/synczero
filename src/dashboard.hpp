@@ -36,12 +36,12 @@ button{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;
 <h2>Training</h2><div class="card" id="trcard"><div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div><b id="trstep">-</b><span id="trsub">no training run yet</span></div><svg id="trspark" width="360" height="46" viewBox="0 0 360 46"></svg><div class="small" id="trinfo"></div></div></div>
 <h2>Map</h2><div class="card"><svg id="map" viewBox="0 14 720 282" style="width:100%;height:auto;display:block;border-radius:8px"></svg><div class="small" id="mapnote"></div></div>
 <h2>Nodes</h2><div class="wrap"><table><thead><tr><th>node</th><th>address</th><th>where</th><th>release</th><th>disk used / quota</th><th>RAM: weights + KV / quota</th><th>RAM hit</th><th>sessions</th><th>cpu</th><th>fs free</th><th>shards</th><th>versions held</th><th>history</th></tr></thead><tbody id="nodes"></tbody></table></div>
-<h2>Token budgets</h2><div class="small" id="bsub"></div><div class="wrap"><table><thead><tr><th>node</th><th>entitlement (tokens/s)</th><th>bucket</th><th>used</th><th>served / refused</th></tr></thead><tbody id="budget"></tbody></table></div>
+<h2>Token accounts</h2><div class="small" id="bsub"></div><div class="wrap"><table><thead><tr><th>who</th><th>balance</th><th>earned</th><th>spent</th><th>packages</th><th>questions / refused</th></tr></thead><tbody id="budget"></tbody></table></div>
 <h2>Pipeline route (one generation step)</h2><div class="route" id="route"></div>
 <h2>Requests</h2><div class="wrap"><table><thead><tr><th>request</th><th>state</th><th>prompt tok</th><th>new tok</th><th>seconds</th><th>tok/s</th></tr></thead><tbody id="reqs"></tbody></table></div>
 <h2>Shards</h2><div class="wrap"><table><thead><tr><th>shard</th><th>version</th><th>health</th><th>copies (* = fresh, alive)</th></tr></thead><tbody id="shards"></tbody></table></div>
 <h2>Try it</h2><div class="card"><textarea id="prompt">Hello, swarm</textarea>
-<div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><label class="small">max tokens <input id="mt" size="4" value="100"></label><label class="small">temperature <input id="temp" size="3" value="0"></label><button id="go">Generate</button></div><pre id="out"></pre></div>
+<div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><label class="small">max tokens <input id="mt" size="4" value="100"></label><label class="small">temperature <input id="temp" size="3" value="0"></label><button id="go">Generate</button></div><div class="small" id="acct" style="margin-top:8px"></div><pre id="out"></pre></div>
 </main><script>window.__S=/*S*/null;</script><script>
 var $=function(id){return document.getElementById(id)};
 function hs(b){var u=['B','KB','MB','GB','TB'],i=0;b=+b||0;while(b>=1000&&i<4){b/=1000;i++}return (i?b.toFixed(1):b.toFixed(0))+' '+u[i]}
@@ -115,9 +115,9 @@ function render(s){
       raw=hh.map(function(v,i){return X(i)+','+Y(v)}).join(' '),trend=sm.map(function(v,i){return X(i)+','+Y(v)}).join(' ');
     $('trspark').innerHTML='<polyline fill="none" stroke="#d97706" stroke-opacity="0.3" stroke-width="1" points="'+raw+'"/><polyline fill="none" stroke="#d97706" stroke-width="2" points="'+trend+'"/>';$('trinfo').textContent='gradient norm '+(+tr.gnorm).toFixed(2)+' - lr '+(+tr.lr).toFixed(5)+' - '+(+tr.tok_s).toFixed(0)+' tok/s'}
   var bg=s.budget||{},bb=$('budget');bb.textContent='';
-  if(bg.capacity>0){c.appendChild(card('serving capacity',(+bg.serve_capacity).toFixed(0)+' tok/s',(100*bg.train_reserve).toFixed(0)+'% of '+(+bg.capacity).toFixed(0)+' kept for training'));
-    $('bsub').textContent='Every node may use the model up to its share of the serving capacity ('+(+bg.serve_capacity).toFixed(1)+' tokens/s, after the '+(100*bg.train_reserve).toFixed(0)+'% reserved for training); the shares add up to '+(+bg.sum_of_budgets).toFixed(1)+'. The capacity is '+(bg.capacity_estimated?'an estimate':'set by the owner')+'. While the swarm has idle capacity a node may use more; when it is busy a node over its share is asked to wait (HTTP 429).';
-    (bg.nodes||[]).forEach(function(x){var r=el('tr');td(r,x.label||x.node);td(r,(+x.rate).toFixed(1));var d=td(r,'');d.appendChild(bar([{v:Math.max(0,x.bucket||0),c:'b1'}],x.cap||0));d.appendChild(el('div','small',(+x.bucket||0).toFixed(0)+' / '+(+x.cap||0).toFixed(0)));td(r,(+x.spent||0).toFixed(0));td(r,(x.admitted||0)+' / '+(x.rejected||0));bb.appendChild(r)});
+  if(bg.mode==='accounts'){
+    $('bsub').textContent='Everybody starts with 0 tokens. A node or browser earns '+(+bg.earn_rate).toFixed(2)+' token for every training token it contributes that the swarm uses; a question costs its answer length plus '+(+bg.prompt_cost).toFixed(2)+' per prompt token. '+bg.accounts+' accounts ('+bg.web_accounts+' browsers); earned '+bg.earned_total+', spent '+bg.spent_total+'. The owner and computers on the private network are free.';
+    (bg.nodes||[]).forEach(function(x){var r=el('tr');td(r,(x.label||x.id)+(x.kind==='web'?' (browser)':''));td(r,(+x.balance).toFixed(0));td(r,(+x.earned).toFixed(0));td(r,(+x.spent).toFixed(0));td(r,String(x.packages||0));td(r,(x.requests||0)+' / '+(x.refused||0));bb.appendChild(r)});
     }
   var tb=$('nodes');tb.textContent='';
   (s.nodes||[]).forEach(function(x){var r=el('tr');var a=td(r,'');a.appendChild(el('span','dot'+(x.state==='alive'?' on':'')));a.appendChild(document.createTextNode(x.label||x.name));if(x.dashboard){var lk=el('a','small',' ↗');lk.href='http://'+x.dashboard+'/ui';lk.target='_blank';lk.title='this node\'s own dashboard (the same swarm, seen through this node)';a.appendChild(lk)}
@@ -137,9 +137,13 @@ function render(s){
 function poll(){fetch('/status',{cache:'no-store'}).then(function(r){return r.json()}).then(function(s){safe(function(){render(s)})}).catch(function(){var h=$('health');h.textContent='unreachable';h.className='badge bad'}).then(function(){setTimeout(poll,1000)})}
 if(window.__S)safe(function(){render(window.__S)});
 poll();
+var wid=(function(){try{var v=localStorage.getItem('synczero_id');if(!v||v.length<8||!/^[A-Za-z0-9_-]+$/.test(v)){v=Array.from(crypto.getRandomValues(new Uint8Array(16))).map(function(b){return ('0'+b.toString(16)).slice(-2)}).join('');localStorage.setItem('synczero_id',v)}return v}catch(e){return 'anon'+Math.random().toString(36).slice(2,14)}})();
+var helperUrl='http://'+location.hostname+':7300/helper?id='+wid;
+function acct(){fetch('/account',{headers:{'x-swarm-web':wid},cache:'no-store'}).then(function(r){return r.json()}).then(function(d){$('acct').innerHTML='Your token account: <b>'+Math.round(d.balance||0)+'</b> tokens (everybody starts at 0 and earns tokens by helping to train: <a href="'+helperUrl+'" target="_blank">open the helper page</a>; computers on the owner\'s own network ask for free).'}).catch(function(){})}
+acct();setInterval(acct,10000);
 $('go').onclick=function(){var t0=performance.now(),o=$('out');o.textContent='...';
-  fetch('/v1/messages',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({max_tokens:+$('mt').value||100,temperature:+$('temp').value||0,messages:[{role:'user',content:$('prompt').value}]})})
-  .then(function(r){return r.json()}).then(function(d){var dt=(performance.now()-t0)/1000;o.textContent=(d.content?d.content[0].text:JSON.stringify(d))+(d.usage?'\n\n-- '+d.usage.output_tokens+' tokens in '+dt.toFixed(2)+' s = '+(d.usage.output_tokens/dt).toFixed(1)+' tok/s':'')})
+  fetch('/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-swarm-web':wid},body:JSON.stringify({max_tokens:+$('mt').value||100,temperature:+$('temp').value||0,messages:[{role:'user',content:$('prompt').value}]})})
+  .then(function(r){return r.json()}).then(function(d){var dt=(performance.now()-t0)/1000;acct();o.textContent=(d.content?d.content[0].text:(d.error&&d.error.message?d.error.message:JSON.stringify(d)))+(d.usage?'\n\n-- '+d.usage.output_tokens+' tokens in '+dt.toFixed(2)+' s = '+(d.usage.output_tokens/dt).toFixed(1)+' tok/s':'')})
   .catch(function(e){o.textContent='error: '+e})};
 </script></body></html>)HTML";
   std::string safe_json; for (char c : status_json) { if (c == '<') safe_json += "\\u003c"; else safe_json += c; }   // never let data close the <script>

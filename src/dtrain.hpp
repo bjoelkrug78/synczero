@@ -415,10 +415,12 @@ class DistTrainer {
     paced_s_ += wait;
   }
   double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
+  std::vector<std::string> route_;   // the nodes of the route of the last training step (token accounts: each earns an equal part of the step's tokens)
   std::map<std::string, double> used_;   // the bytes of each corpus chunk this run has sampled since the last report: the leader retires chunks the training has used up (the rolling corpus)
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active, long tokens_per_step = 0) {   // progress for `ctl status` and the dashboard (best effort)
     char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f,\"tps\":%ld}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s, tokens_per_step);
     std::string body = b; if (!used_.empty()) { body.pop_back(); body += ",\"used\":{"; bool first = true; for (auto& [n, v] : used_) { char u[64]; snprintf(u, sizeof u, "%s\"%s\":%.0f", first ? "" : ",", n.c_str(), v); body += u; first = false; } body += "}}"; used_.clear(); }
+    if (!o_.outer && active && !route_.empty()) { body.pop_back(); body += ",\"route\":["; for (size_t i = 0; i < route_.size(); i++) body += (i ? ",\"" : "\"") + route_[i] + "\""; body += "]}"; }   // (the nodes whose shards computed this step: the leader credits their token accounts)
     try { auth::admin_call(o_.master, "/admin/train", body); } catch (...) {}
   }
   // The calls that switch the leader's mode (and release it again) must not be lost: tried up to three times, half a second apart (a leader that is busy answers 503, or not at all, for a moment).
@@ -718,6 +720,7 @@ class DistTrainer {
   double try_step(int step, const std::string& data, size_t ntr, float& gnorm_out) {
     Json st = status();
     Plan P; std::string err; if (!plan(st, P, err)) throw std::runtime_error("cannot plan a route: " + err);
+    { route_.clear(); std::set<std::string> seen; for (auto& a : P.nodes) if (!a.node.empty() && seen.insert(a.node).second) route_.push_back(a.node); }
     const bool timing = getenv("SWARM_TIMING") != nullptr; double t_mark = now(); std::string tline;
     auto lap = [&](const char* what) { const double t = now(); if (timing) { char b[64]; snprintf(b, sizeof b, " %s %.0f ms", what, (t - t_mark) * 1e3); tline += b; } t_mark = t; };
     const long rid = ++rid_;

@@ -568,11 +568,8 @@ static void print_cluster(const Json& s) {
   { auto& t = s.get("master").get("tokenizer"); if (!t.is_null()) printf("TOKENS  the model reads and writes tokens: %d symbols (tokenizer %.16s)\n", (int)t.get("vocab").num(), t.get("hash").s.c_str()); }
   { auto& d = s.get("data"); if (!d.is_null() && !d.get("sources").a.empty()) { std::string l; for (auto& x : d.get("sources").a) { if (!l.empty()) l += ", "; l += x.get("dataset").s + " (" + (x.get("license").s.empty() ? "license unknown" : x.get("license").s) + ", " + hs(x.get("bytes").num()) + ")"; }
       printf("SOURCES %s   (synczero data sources)\n", l.substr(0, 400).c_str()); } }
-  { auto& b = s.get("budget"); if (!b.is_null() && b.get("capacity").num() > 0) {   // fair use: what the swarm can serve and what each node may use of it
-      const double ssum = b.get("sum_of_budgets").num(), serve = b.get("serve_capacity").num();
-      printf("BUDGET  the swarm can serve %.0f tokens/s%s; %.0f%% is reserved for training, leaving %.0f tokens/s to share among the nodes (sum %.1f <= %.1f) | load %.0f%%\n", b.get("capacity").num(), b.get("capacity_estimated").b ? " (an estimate; the owner can set it: ctl budget capacity N)" : "",
-             100 * b.get("train_reserve").num(), serve, ssum, serve, serve > 0 ? 100 * b.get("load").num() / serve : 0.0);
-      for (auto& x : b.get("nodes").a) printf("  %-9s %6.1f tokens/s (bucket %6.0f of %-6.0f) | used %7.0f | served %ld, refused %ld\n", lab(x, "node").c_str(), x.get("rate").num(), x.get("bucket").num(), x.get("cap").num(), x.get("spent").num(), (long)x.get("admitted").num(), (long)x.get("rejected").num());
+  { auto& b = s.get("budget"); if (!b.is_null() && b.get("mode").s == "accounts") {
+      printf("TOKENS  accounts: %ld (%ld browsers) | earned %.0f, spent %.0f | earn rate %.2f per training token, prompt cost %.2f (synczero ctl accounts)\n", (long)b.get("accounts").num(), (long)b.get("web_accounts").num(), b.get("earned_total").num(), b.get("spent_total").num(), b.get("earn_rate").num(), b.get("prompt_cost").num());
   } }
   { auto& rq = s.get("requests"); if (!rq.is_null()) {
       size_t na = rq.get("active").a.size(); printf("REQUESTS %zu running", na);
@@ -720,6 +717,20 @@ static std::atomic<bool> g_islands_stop{false};
 // (a copy of it goes to --out); the same settings give the same weights as the run, bit for bit.
 // synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE [--web-code C] [--web-dir D]] [--window 5] [--allow KEY,..|--allow-any] [--coordinator-key KEY] [--key FILE]: a node of the tree
 // between helpers and the swarm (src/aggregator.hpp): it takes the helpers' float32 updates, combines the ones that arrive within a window into one and pushes that upstream (to a coordinator or to another aggregator).
+// TOKEN ACCOUNTS: the islands' coordinator tells the leader which work packages it integrated (batched, every two seconds): a browser is "web:ID", a native island "key:" + the start of its key.
+struct EarnBatcher {
+  std::mutex mu; std::map<std::string, double> pend; std::string http;
+  void add(const std::string& who, double tokens) { const std::string id = who.rfind("web:", 0) == 0 ? who : (who.size() == 64 ? "key:" + who.substr(0, 16) : std::string()); if (id.empty() || !(tokens > 0)) return; std::lock_guard<std::mutex> lk(mu); pend[id] += tokens; }
+  void flush() { std::map<std::string, double> out; { std::lock_guard<std::mutex> lk(mu); out.swap(pend); } if (out.empty()) return; Json c = Json::object(); for (auto& [k, v] : out) c.set(k, v);
+    try { auth::admin_call(http, "/admin/credit", Json::object().set("credits", c).dump()); } catch (std::exception&) { std::lock_guard<std::mutex> lk(mu); for (auto& [k, v] : out) pend[k] += v; } }
+};
+static std::function<void(const std::string&, double)> make_earn(const std::string& http) {
+  auto b = std::make_shared<EarnBatcher>(); b->http = http; std::thread([b] { for (;;) { std::this_thread::sleep_for(std::chrono::seconds(2)); b->flush(); } }).detach();
+  return [b](const std::string& who, double tokens) { b->add(who, tokens); };
+}
+static std::function<std::string(const std::string&, const std::string&, const std::string&, const std::string&)> make_leader_fn(const std::string& http) {
+  return [http](const std::string& method, const std::string& path, const std::string& body, const std::string& id) { return net::http_call(http, method, path, body, "x-swarm-web: " + id + "\r\ncontent-type: application/json\r\n"); };
+}
 static std::string swarm_text_slice(const std::string& http, size_t want, const std::string& part = "all");
 static int cmd_islands_aggregate() {
   const std::string up = opt("--upstream", ""); const size_t cp = up.rfind(':'); if (up.empty() || cp == std::string::npos) { fprintf(stderr, "usage: synczero islands aggregate --upstream HOST:PORT [--port 7210] [--web-port W --web-data FILE] [--window 5] [--allow KEY,...|--allow-any]\n"); return 2; }
@@ -833,6 +844,7 @@ static int cmd_islands_serve_holders() {
   front.allow_any = has_flag("--allow-any"); front.max_arrivals = max_arrivals; front.delta_dir = opt("--keep-deltas", ""); if (!front.delta_dir.empty()) std::filesystem::create_directories(front.delta_dir);
   front.log = [&](const std::string& msg) { printf("[islands] %s\n", msg.c_str()); fflush(stdout); std::ofstream(work + "/islands.log", std::ios::app) << (long)auth::unix_now() << " " << msg << "\n"; };
   front.on_done = [] { DistTrainer::request_stop(); };
+  front.on_earn = make_earn(http);
   front.plan = islands::WorkPlan(cfg, opt("--parts", "all"));
   if (opt("--parts", "all") == "cycle") { std::string tzs = opt("--tz-offset", ""); int tz = tzs.empty() ? 0 : (int)(atof(tzs.c_str()) * 60); if (tzs.empty()) { const time_t t0 = time(nullptr); struct tm lt, gt; os::local_time(t0, &lt); gt = lt;
 #ifdef _WIN32
@@ -859,7 +871,7 @@ static int cmd_islands_serve_holders() {
   if (opt("--web-port", "") != "") {
     islands::WebDoorOpts wo; wo.dir = opt("--web-dir", ""); if (wo.dir.empty()) { wo.dir = (std::filesystem::path(os::exe_path()).parent_path() / "web").string(); if (!std::filesystem::exists(wo.dir + "/helper.html")) wo.dir = "web"; }
     wo.code = opt("--web-code", ""); wo.log = front.log; const std::string wd = opt("--web-data", ""); if (!wd.empty()) wo.text = load_corpus(wd); else wo.text_fn = [http](const std::string& part) { return swarm_text_slice(http, 2u << 20, part); };
-    wo.trainer_running = [&] { return trainer_up.load(); };
+    wo.trainer_running = [&] { return trainer_up.load(); }; wo.leader_fn = make_leader_fn(http);
     wo.nodes_fn = [http] { Json st = Json::parse(http_call(http, "GET", "/status")); std::string o = "["; for (auto& n : st.get("nodes").a) { if (n.get("lat").is_null() || n.get("lon").is_null() || (n.get("lat").num() == 0 && n.get("lon").num() == 0 && n.get("place").s.empty())) continue; char b[64]; snprintf(b, sizeof b, "%s{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"", o.size() > 1 ? "," : "", n.get("lat").num(), n.get("lon").num()); std::string pl = n.get("place").s; for (auto& c : pl) if (c == '"' || c == '\\' || (unsigned char)c < 32) c = ' '; o += b + pl + "\"}"; } return o + "]"; };
     front.expect = [&door] { return door ? door->active_helpers() : 1; };
     front.allow_web = true; door = std::make_unique<islands::WebDoor<islands::HolderFront>>(front, wo); web_ls = net::listen_on(opt("--host", "0.0.0.0"), (int)optd("--web-port", 7300));
@@ -1536,12 +1548,20 @@ int main(int argc, char** argv) {
         if (A[k + 1] == "auto") { printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"auto\":true,\"max\":" + std::string(k + 2 < A.size() && A[k + 2].rfind("--", 0) != 0 ? A[k + 2] : "0") + "}").c_str()); return 0; }
         if (A[k + 1] == "fixed") { printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"auto\":false}").c_str()); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/replication", "{\"replication\":" + A[k + 1] + "}").c_str()); return 0; }
+      if (what == "accounts") {   // synczero ctl [HOST:HTTP] accounts [--json]: who holds how many tokens
+        if (A.size() > k + 3 && A[k + 1] == "credit") { Json c = Json::object(); c.set(A[k + 2], atof(A[k + 3].c_str())); printf("%s\n", auth::admin_call(addr, "/admin/credit", Json::object().set("credits", c).dump()).c_str()); return 0; }
+        Json st = Json::parse(http_call(addr, "GET", "/status")); const auto& b = st.get("budget");
+        for (size_t i = k + 1; i < A.size(); i++) if (A[i] == "--json") { printf("%s\n", b.dump().c_str()); return 0; }
+        printf("%ld accounts (%ld browsers); earned %.0f, spent %.0f tokens; earn rate %.2f, prompt cost %.2f\n", (long)b.get("accounts").num(), (long)b.get("web_accounts").num(), b.get("earned_total").num(), b.get("spent_total").num(), b.get("earn_rate").num(), b.get("prompt_cost").num());
+        for (auto& x : b.get("nodes").a) printf("  %-14s %-5s balance %8.0f | earned %8.0f | spent %8.0f | %ld packages | %ld questions, %ld refused\n", x.get("label").s.empty() ? x.get("id").s.substr(0, 14).c_str() : x.get("label").s.c_str(), x.get("kind").s.c_str(), x.get("balance").num(), x.get("earned").num(), x.get("spent").num(), (long)x.get("packages").num(), (long)x.get("requests").num(), (long)x.get("refused").num());
+        return 0;
+      }
       if (what == "budget") {   // synczero ctl [HOST:HTTP] budget [capacity N|auto] [train-reserve F] [burst S] [ramp S] [prompt-cost F]: the fair-use policy (the owner's)
         Json b = Json::object(); bool any = false;
         for (size_t i = k + 1; i + 1 < A.size(); i += 2) {
           const std::string key = A[i], v = A[i + 1]; const double num = v == "auto" ? 0 : atof(v.c_str()); any = true;
           if (key == "capacity") b.set("capacity", num); else if (key == "train-reserve") b.set("train_reserve", num);
-          else if (key == "burst") b.set("burst_s", num); else if (key == "ramp") b.set("ramp_s", num); else if (key == "prompt-cost") b.set("prompt_cost", num); else { fprintf(stderr, "unknown budget setting '%s'\n", key.c_str()); return 2; }
+          else if (key == "burst") b.set("burst_s", num); else if (key == "ramp") b.set("ramp_s", num); else if (key == "prompt-cost") b.set("prompt_cost", num); else if (key == "earn-rate") b.set("earn_rate", num); else if (key == "lan-free") b.set("lan_free", v == "on" || v == "1" || v == "yes"); else { fprintf(stderr, "unknown budget setting '%s'\n", key.c_str()); return 2; }
         }
         if (!any) { print_cluster(Json::parse(http_call(addr, "GET", "/status"))); return 0; }
         printf("%s\n", auth::admin_call(addr, "/admin/budget", b.dump()).c_str()); return 0;

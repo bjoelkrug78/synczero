@@ -18,6 +18,8 @@ label{display:flex;justify-content:space-between;gap:10px;align-items:center}inp
 <div><div class="k">Updates applied</div><div class="v" id="s_arr">-</div></div><div><div class="k">Tokens trained</div><div class="v" id="s_tok">-</div></div></div>
 <div class="card"><div class="k">Training loss of the network (lower is better)</div><canvas id="chart" height="110" style="width:100%;display:block"></canvas><p class="mut" id="lossnote">waiting for the first updates...</p></div>
 <div class="card"><div class="k">Where the nodes are</div><canvas id="map" height="150" style="width:100%;display:block"></canvas><p class="mut" id="mapnote">no node has said where it is yet (a node can: synczero node --location Berlin)</p></div>
+<div class="card"><div class="k">Your tokens</div><div class="v" id="bal">0</div><p class="mut" style="margin:6px 0 10px">Everybody starts at 0. Every update you send that the swarm uses earns tokens; a question costs tokens. Your account stays in this browser (<span id="myid"></span>).</p>
+<textarea id="q" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">Hello, swarm</textarea><button id="ask" style="margin-top:8px">Ask the network</button><pre id="ans" style="margin-top:8px"></pre></div>
 <div class="card"><button id="go">Start helping</button><p class="mut" id="state" style="margin-top:10px">Not started.</p></div>
 <div class="card"><div class="k" style="margin-bottom:6px">Your contribution</div><div class="grid"><div><div class="k">Rounds sent</div><div class="v" id="rounds">0</div></div><div><div class="k">Tokens you trained</div><div class="v" id="mytok">0</div></div><div><div class="k">All-time (this browser)</div><div class="v" id="alltok">0</div></div><div><div class="k">Share of the network</div><div class="v" id="share">-</div></div><div><div class="k">Last loss</div><div class="v" id="loss">-</div></div>
 <div><div class="k">Time per round</div><div class="v" id="ms">-</div></div><div><div class="k">Running</div><div class="v" id="up">0s</div></div></div></div>
@@ -38,8 +40,8 @@ const wasi = { wasi_snapshot_preview1: {
 const say = m => postMessage({ t: 'log', msg: m });
 function cstr(p) { const b = new Uint8Array(ex.memory.buffer); let e = p; while (b[e]) e++; return new TextDecoder().decode(b.subarray(p, e)); }
 function put(bytes) { const p = ex.hc_buffer(bytes.length); new Uint8Array(ex.memory.buffer, p, bytes.length).set(bytes); }
-async function call(url, opt) { const r = await fetch(url, opt); const line = r.headers.get('X-Line') || ''; if (r.status === 403) throw new Error(await r.text()); return { r, line, body: new Uint8Array(await r.arrayBuffer()) }; }
-onmessage = async e => { const m = e.data; try { await run(m); } catch (err) { postMessage({ t: 'fatal', msg: String(err && err.message || err) }); } };
+let ME = ''; async function call(url, opt) { opt = Object.assign({}, opt || {}); opt.headers = Object.assign({ 'X-Id': ME }, opt.headers || {}); const r = await fetch(url, opt); const line = r.headers.get('X-Line') || ''; if (r.status === 403) throw new Error(await r.text()); return { r, line, body: new Uint8Array(await r.arrayBuffer()) }; }
+onmessage = async e => { const m = e.data; ME = m.id || ''; try { await run(m); } catch (err) { postMessage({ t: 'fatal', msg: String(err && err.message || err) }); } };
 async function run(m) {
   const q = m.code ? '?code=' + encodeURIComponent(m.code) : '', b = m.base;
   say('loading the training core...'); const wasm = await (await fetch(b + '/helper.wasm' + q)).arrayBuffer();
@@ -80,6 +82,14 @@ function mine() { let a = 0; try { a = +localStorage.getItem('synczero_tokens') 
 function showMine(session) { $('mytok').textContent = big(session); $('alltok').textContent = big(mine() + 0); $('share').textContent = lastStats && lastStats.tokens > 0 ? (100 * Math.min(1, session / lastStats.tokens)).toFixed(session > 0 && session / lastStats.tokens < 0.001 ? 3 : 1) + ' %' : '-'; }
 async function stats() { try { const j = await (await fetch('/h/stats')).json(); lastStats = j; draw(j.loss || []); drawMap(j.nodes || []); showMine(sessionTokens); $('s_par').textContent = big(j.parameters) + ' weights'; $('s_help').textContent = j.helpers_now + (worker ? ' (incl. you)' : ''); $('s_arr').textContent = big(j.arrivals); $('s_tok').textContent = big(j.tokens); } catch (e) {} }
 const $ = id => document.getElementById(id); let sessionTokens = 0, worker = null, wake = null, t0 = 0, tick = 0, rounds = 0;
+
+const ME_ID = (() => { try { const u = new URLSearchParams(location.search).get('id'); let v = u && /^[A-Za-z0-9_-]{8,64}$/.test(u) ? u : localStorage.getItem('synczero_id'); if (!v || !/^[A-Za-z0-9_-]{8,64}$/.test(v)) v = Array.from(crypto.getRandomValues(new Uint8Array(16))).map(b => ('0' + b.toString(16)).slice(-2)).join(''); localStorage.setItem('synczero_id', v); return v; } catch (e) { return 'anon' + Math.random().toString(36).slice(2, 14); } })();
+$('myid').textContent = ME_ID.slice(0, 6) + '...';
+const cq = new URLSearchParams(location.search).get('code') ? '?code=' + encodeURIComponent(new URLSearchParams(location.search).get('code')) : '';
+async function balance() { try { const d = await (await fetch('/h/account' + cq, { headers: { 'X-Id': ME_ID }, cache: 'no-store' })).json(); $('bal').textContent = Math.round(d.balance || 0) + ' tokens'; } catch (e) {} }
+balance(); setInterval(balance, 4000);
+$('ask').onclick = async () => { const o = $('ans'); o.textContent = '...'; try { const r = await fetch('/h/ask' + cq, { method: 'POST', headers: { 'X-Id': ME_ID, 'content-type': 'application/json' }, body: JSON.stringify({ max_tokens: 100, temperature: 0, messages: [{ role: 'user', content: $('q').value }] }) }); const d = await r.json();
+  o.textContent = d.content ? d.content[0].text + '\n\n-- ' + (d.usage ? d.usage.output_tokens + ' tokens' : '') : (d.error && d.error.message ? d.error.message : JSON.stringify(d)); } catch (e) { o.textContent = 'error: ' + e; } balance(); };
 const code = new URLSearchParams(location.search).get('code') || '';
 function log(m) { const l = $('log'); l.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + l.textContent.slice(0, 4000); }
 function fmt(s) { s = Math.floor(s); return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm ' + s % 60 + 's' : Math.floor(s / 3600) + 'h ' + Math.floor(s % 3600 / 60) + 'm'; }
@@ -91,7 +101,7 @@ $('go').onclick = () => {
   const blob = new Blob([WORKER], { type: 'text/javascript' }); worker = new Worker(URL.createObjectURL(blob)); rounds = 0; sessionTokens = 0; $('rounds').textContent = 0; t0 = Date.now();
   worker.onmessage = e => { const m = e.data; if (m.t === 'log') log(m.msg); else if (m.t === 'fatal') { log('STOPPED: ' + m.msg); stop('Stopped: ' + m.msg); } else if (m.t === 'round') { rounds = m.n; sessionTokens += m.tokens; try { localStorage.setItem('synczero_tokens', String(mine() + m.tokens)); } catch (e) {} showMine(sessionTokens); $('rounds').textContent = m.n; $('loss').textContent = m.loss.toFixed(3); $('ms').textContent = (m.ms / 1000).toFixed(1) + 's'; $('state').textContent = 'Helping. Last answer: ' + m.ans; log('round ' + m.n + ': loss ' + m.loss.toFixed(3) + ' -> ' + m.ans); } };
   worker.onerror = e => { log('error: ' + e.message); stop('Stopped: ' + e.message); };
-  worker.postMessage({ base: location.origin, code, seconds: Math.max(1, Math.min(600, +$('secs').value || 20)), batch: 4, lr: 3e-3 });
+  worker.postMessage({ base: location.origin, code, id: ME_ID, seconds: Math.max(1, Math.min(600, +$('secs').value || 20)), batch: 4, lr: 3e-3 });
   $('go').textContent = 'Stop'; $('go').className = 'stop'; $('state').textContent = 'Starting...'; tick = setInterval(() => $('up').textContent = fmt((Date.now() - t0) / 1000), 1000); keepAwake();
 };
 </script></body></html>

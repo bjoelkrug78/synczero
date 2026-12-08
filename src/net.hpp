@@ -103,12 +103,19 @@ inline bool private_address(const std::string& ip) {
   unsigned a = 0, b = 0, c = 0, d = 0; if (sscanf(ip.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return ip.empty() || ip == "::1";
   return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254);
 }
+inline bool valid_web_id(const std::string& s) { if (s.size() < 8 || s.size() > 64) return false; for (char c : s) if (!isalnum((unsigned char)c) && c != '_' && c != '-') return false; return true; }   // a browser's account ID (random, kept in the browser)
 inline bool api_public_ok(const std::string& ip, const std::string& method, std::string path) {
   if (private_address(ip)) return true; const char* e = getenv("SYNCZERO_API_PUBLIC"); if (e && std::string(e) == "open") return true;
   const size_t q = path.find('?'); if (q != std::string::npos) path.resize(q);
   if (method == "GET" && (path == "/ui" || path == "/")) { const char* u = getenv("SYNCZERO_UI_PUBLIC"); return !(u && std::string(u) == "off"); }   // the dashboard page: it only reads /status (public already); its chat box is not public
-  if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest" || path == "/data/expertmap";
+  if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest" || path == "/data/expertmap" || path == "/account";
   if (method == "POST") return path == "/data/holders" || path.rfind("/admin/", 0) == 0;
+  return false;
+}
+// With the headers: a request that carries a browser account (X-Swarm-Web: the ID) may ask the model from anywhere - it is paid from that account, which holds only what it earned (src/accounts.hpp).
+inline bool api_public_ok(const std::string& ip, const std::string& method, std::string path, const std::map<std::string, std::string>& hdr) {
+  if (api_public_ok(ip, method, path)) return true; const size_t q = path.find('?'); if (q != std::string::npos) path.resize(q);
+  if (method == "POST" && path == "/v1/messages") { auto it = hdr.find("x-swarm-web"); return it != hdr.end() && valid_web_id(it->second); }
   return false;
 }
 inline bool is_loopback(const std::string& host) { return host == "localhost" || host.rfind("127.", 0) == 0; }

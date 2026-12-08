@@ -53,6 +53,7 @@ class Coordinator {
  public:
   Coordinator(Config c, Getter weights, int islands, float outer_lr, float momentum, float alpha, std::string tokenizer = "")
       : c_(c), w_(std::move(weights)), n_((float)std::max(1, islands)), lr_(outer_lr), mom_(momentum), alpha_(alpha), tok_(std::move(tokenizer)) { for (auto& s : model_specs(c_)) v_[s.name].assign(spec_numel(s), 0.f); }
+  std::function<void(const std::string& who, double tokens)> on_earn;   // TOKEN ACCOUNTS: told of every update that was integrated, with the tokens it trained (weighted by how old it was)
   WorkPlan plan;   // which part (expert) the next island is asked to train (docs/DAYNIGHT.md)
   long max_stale = 0;   // an arrival that started from weights more than this many outer steps old is refused (the island pulls again): 0 = no limit
   std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir;   // delta_dir: keep every arrival's payload (a run can be replayed from them)
@@ -75,7 +76,7 @@ class Coordinator {
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
       const float scale = ((float)members / n_) * stale_weight(stale, alpha_);
       for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
-      version_++; arrivals_++; tokens_ += tokens; plan.credit(part, tokens);
+      version_++; arrivals_++; tokens_ += tokens; plan.credit(part, tokens); if (on_earn) on_earn(peer, tokens * stale_weight(stale, alpha_));
       char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s (part %s): base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), part.c_str(), base, stale, scale, tokens, version_); log(buf);
       if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
       return "OK " + std::to_string(version_) + " " + std::to_string(stale) + " " + std::to_string(scale);
@@ -118,6 +119,7 @@ class HolderFront : public OuterFeed {
   std::set<std::string> allow; bool allow_any = false, allow_web = false, allow_q8 = false;   /* allow_q8: only to replay old kept arrivals */ std::function<void(const std::string&)> log = [](const std::string&) {}; std::string delta_dir; long max_arrivals = 0; std::function<void()> on_done; int timeout_s = 900;
   // BATCHING (many helpers, e.g. browsers): arrivals that come within window_s of each other (or until `expect()` helpers have all sent theirs) are combined into ONE outer step: their pseudo-gradients, each weighted by its
   // staleness, are averaged over max(batch, expect()) - the number of helpers that share a round - so that ten helpers move the model by their mean and not ten times as far, and the holders commit once, not ten times.
+  std::function<void(const std::string& who, double tokens)> on_earn;   // TOKEN ACCOUNTS: told of every update that was integrated, with the tokens it trained (weighted by how old it was)
   WorkPlan plan;   // which part (expert) the next island is asked to train
   double window_s = 0; size_t max_batch = 64; float alpha = 0.5f; long max_stale = 0; std::function<int()> expect;
   long arrivals() { std::lock_guard<std::mutex> lk(mu_); return arrivals_; }
@@ -176,7 +178,7 @@ class HolderFront : public OuterFeed {
       const long stale = cur - p->a.base;
       if (p->a.base < 0 || p->a.base > cur) { p->reply = "ERR stale: unknown base version"; p->done = true; log("an arrival from " + p->a.peer.substr(0, 16) + " refused: its base " + std::to_string(p->a.base) + " is not a version of this run (now " + std::to_string(cur) + ")"); continue; }
       if (max_stale > 0 && stale > max_stale) { p->reply = "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; p->done = true; continue; }
-      p->stale = stale; p->w = stale_weight(stale, alpha); keep.push_back(p); sw.push_back(p->w); plan.credit(p->a.part, p->a.tokens);
+      p->stale = stale; p->w = stale_weight(stale, alpha); p->sw0 = p->w; keep.push_back(p); sw.push_back(p->w); plan.credit(p->a.part, p->a.tokens);
     }
     cv_.notify_all(); if (keep.empty()) return false;
     double U = 0; for (auto& p : keep) U += (double)p->a.members;   // helpers behind these arrivals (an aggregator's arrival counts for all of its members)
@@ -195,6 +197,7 @@ class HolderFront : public OuterFeed {
   }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
     if (!a.weighted) plan.credit(a.part, a.tokens);
+    if (on_earn) { if (a.weighted) { for (auto& p : curv_) on_earn(p->a.peer, p->a.tokens * p->sw0); } else on_earn(a.peer, a.tokens * stale_weight(stale, alpha)); }
     std::lock_guard<std::mutex> lk(mu_); committed_ = version; const long members = curv_.empty() ? 1 : (long)curv_.size(); arrivals_ += members; tokens_ += a.tokens;
     char buf[200]; if (a.weighted) snprintf(buf, sizeof buf, "batch of %ld arrival(s) from %.16s (arrivals so far %ld): %.0f tokens -> version %ld", members, a.peer.c_str(), arrivals_, a.tokens, version); else snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
     if (!delta_dir.empty() && !a.weighted) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }
@@ -205,7 +208,7 @@ class HolderFront : public OuterFeed {
   void failed(const OuterArrival& a, const std::string& why) override { std::lock_guard<std::mutex> lk(mu_); log("arrival from " + a.peer.substr(0, 16) + " not applied: " + why); finish("ERR not applied: " + why); }
   void snapshot(long step) override { std::lock_guard<std::mutex> lk(mu_); if (!have_snap_) { start_ = step; committed_ = step; have_snap_ = true; } snap_ = step; if (step > committed_) committed_ = step; }   // (a later run of the trainer, after the swarm trained by itself in between, starts at a higher step)
  private:
-  struct Pending { OuterArrival a; bool done = false; std::string reply; long stale = 0; float w = 1.f; };
+  struct Pending { OuterArrival a; bool done = false; std::string reply; long stale = 0; float w = 1.f, sw0 = 1.f; };
   void finish(const std::string& r) {
     if (cur_) { cur_->reply = r; cur_->done = true; cur_.reset(); }
     for (auto& p : curv_) { p->reply = r.rfind("OK ", 0) == 0 ? "OK " + std::to_string(committed_) + " " + std::to_string(p->stale) + " " + std::to_string(p->w) : r; p->done = true; } curv_.clear(); cv_.notify_all();

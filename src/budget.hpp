@@ -27,11 +27,12 @@ struct BudgetPolicy {
   double burst_s = 120;        // a bucket holds this many seconds of its rate
   double ramp_s = 3600;        // a new node's weight grows from a quarter to its full value over this time
   double prompt_cost = 0.25;   // a prompt token costs this fraction of a generated token
-  std::string line() const { std::ostringstream o; o << capacity << ' ' << train_reserve << ' ' << burst_s << ' ' << ramp_s << ' ' << prompt_cost; return o.str(); }
-  bool parse(const std::string& s) { std::istringstream i(s); return (bool)(i >> capacity >> train_reserve >> burst_s >> ramp_s >> prompt_cost); }
+  double earn_rate = 1.0;      // TOKEN ACCOUNTS (src/accounts.hpp): tokens earned for every training token of a work package that was integrated (the fields above are from the older fair-use shares and no longer limit anybody)
+  std::string line() const { std::ostringstream o; o << capacity << ' ' << train_reserve << ' ' << burst_s << ' ' << ramp_s << ' ' << prompt_cost << ' ' << earn_rate; return o.str(); }
+  bool parse(const std::string& s) { std::istringstream i(s); if (!(i >> capacity >> train_reserve >> burst_s >> ramp_s >> prompt_cost)) return false; if (!(i >> earn_rate)) earn_rate = 1.0; return true; }
   void clamp() {
     capacity = std::max(0.0, capacity); train_reserve = std::min(0.9, std::max(0.0, train_reserve));
-    burst_s = std::max(1.0, burst_s); ramp_s = std::max(0.0, ramp_s); prompt_cost = std::min(1.0, std::max(0.0, prompt_cost));
+    burst_s = std::max(1.0, burst_s); ramp_s = std::max(0.0, ramp_s); prompt_cost = std::min(1.0, std::max(0.0, prompt_cost)); earn_rate = std::min(1000.0, std::max(0.0, earn_rate));
   }
 };
 
