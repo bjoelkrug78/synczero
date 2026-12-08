@@ -11,9 +11,11 @@ rm -rf "$D"; mkdir -p "$D/h1" "$D/h2"
 HOME=$D/h1 $T node --dir $D/a --disk 1G --ram 256M --threads 2 --new --d 32 --heads 2 --layers 2 --ctx 24 --ff 64 --replication 1 > $D/a.log 2>&1 & NP[1]=$!
 for i in $(seq 1 60); do [ -s $D/a/api.port ] && break; sleep 1; done; sleep 4
 echo "== another computer runs synczero seed while a swarm is there"
-HOME=$D/h2 timeout 60 $T seed --yes --dir $D/b > $D/b.out 2>&1; rc=$?
+HOME=$D/h2 timeout 60 $T seed --yes --new --dir $D/b > $D/b.out 2>&1; rc=$?
 grep -q "already announces itself" $D/b.out && ok "it says so and stops (exit $rc): $(grep -m1 'already announces' $D/b.out | cut -c1-120)" || bad "no refusal: $(tail -3 $D/b.out | cut -c1-150)"
 [ ! -e $D/b/general.bpe ] && [ ! -d $D/h2/.synczero/seedwork ] && ok "nothing was fetched or created" || bad "it started to fetch"
+echo "== without the hidden --new a seed creates nothing"
+HOME=$D/h2 timeout 30 $T seed --yes --dir $D/c > $D/c.out 2>&1; grep -q "only ONE swarm" $D/c.out && [ ! -e $D/c/general.bpe ] && ok "no --new: it says there is one swarm, and creates nothing" || bad "created something: $(tail -2 $D/c.out | cut -c1-140)"
 echo "== the seed's own directory holds the swarm: it leads it again, no second swarm"
 kill -9 ${NP[1]} $(pgrep -f "synczero_seedguard/a") 2>/dev/null; sleep 2; for d in /dev/shm/synczero-*; do case "$(head -1 "$d/owner" 2>/dev/null)" in "$D"/*) rm -rf "$d";; esac; done; ID=$(cat $D/a/swarm.id); rm -f $D/a/api.port
 HOME=$D/h1 $T node --dir $D/a --disk 1G --ram 256M --threads 2 --new --d 32 --heads 2 --layers 2 --ctx 24 --ff 64 --replication 1 > $D/a2.log 2>&1 & NP[2]=$!

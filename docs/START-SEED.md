@@ -1,5 +1,7 @@
 # Starting the seed on your own computer
 
+> **There is ONE swarm and it exists** (the owner's Raspberry Pi). Do not create another: a computer that wants to take part runs a plain `synczero`. On the Pi, `synczero seed` adopts the swarm it holds and adds the fixed ports, the public address and the corpus feed to its settings (docs/ZERO-CONFIG.md). The manual recipe below is how a swarm is started the first time - a recovery measure now (docs/RECOVERY.md).
+
 The first node of a swarm: it creates the swarm, holds the whole model, trains while nobody asks, and is the address everybody else joins (and, for computers behind a home router, the relay). One node, using as many threads as you give it. Everything here is also in the README ("Joining over the internet"); this is the order to do it in.
 
 ## 1. Download

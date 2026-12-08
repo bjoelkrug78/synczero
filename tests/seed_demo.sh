@@ -48,9 +48,9 @@ python3 $D/hub.py $D > $D/hub.log 2>&1 & HUB=$!
 for i in $(seq 1 60); do [ -s $D/hub.port ] && break; sleep 0.5; done; export HF_ENDPOINT=http://127.0.0.1:$(cat $D/hub.port)
 export HOME=$D/home SYNCZERO_SEED_TOKBYTES=1500000 SYNCZERO_SEED_VOCAB=400; jget() { python3 -I -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
 echo "== no terminal and nothing said: it does not start"
-$T seed < /dev/null > $D/a.out 2>&1; rc=$?; grep -q "Not started" $D/a.out && [ ! -e $D/home/.synczero/node.conf ] && ok "the notice is shown, nothing is started (exit $rc)" || bad "no refusal: $(tail -3 $D/a.out)"
+$T seed --new < /dev/null > $D/a.out 2>&1; rc=$?; grep -q "Not started" $D/a.out && [ ! -e $D/home/.synczero/node.conf ] && ok "the notice is shown, nothing is started (exit $rc)" || bad "no refusal: $(tail -3 $D/a.out)"
 echo "== synczero seed --yes: everything by itself"
-$T seed --yes --ram 512M --disk 3G --threads 2 --dir $D/seed --port 17900 --control-port 17901 --http-port 17902 > $D/seed.out 2>&1 & NP[1]=$!
+$T seed --yes --new --ram 512M --disk 3G --threads 2 --dir $D/seed --port 17900 --control-port 17901 --http-port 17902 > $D/seed.out 2>&1 & NP[1]=$!
 for i in $(seq 1 180); do [ -s $D/seed/api.port ] && break; sleep 1; done
 [ -s $D/seed/general.bpe ] && ok "a tokenizer was learned from the mix: $(head -c 60 $D/seed/general.bpe | head -1 | cut -c1-50)" || bad "no tokenizer: $(tail -6 $D/seed.out | cut -c1-160)"
 grep -q "small model" $D/seed.out && ok "the shape was chosen from the memory: $(grep -m1 'small model' $D/seed.out | sed 's/.*-> //' | cut -c1-90)" || bad "no shape: $(grep -m1 'This computer' $D/seed.out | cut -c1-120)"

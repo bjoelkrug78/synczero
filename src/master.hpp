@@ -209,6 +209,44 @@ class Master {
   bool rep_auto_ = true; int rep_auto_max_ = 100, rep_now_ = 0;   // automatic replication (see reconcile): on, up to this many nodes; the number of copies wanted at the last pass
   static bool helpers_on() { static const bool on = getenv("SYNCZERO_NO_HELPERS") == nullptr; return on; }
   // THE INT8 QUALITY GATE (docs/DAYNIGHT.md): with the gate on, an int8 copy is served only for a version whose int8 copy was measured against its float32 original and approved (synczero int8 gate); until one is, the last approved one - or float32 - answers.
+  // THE NODE LEDGER (docs/ZERO-CONFIG.md, "Every node has one ID"): what the leader has seen of every node, by its ID, kept across restarts of the node AND of the leader (<dir>/ledger.json): when it first appeared, how often it came
+  // back (sessions), how long it was online in all, how much of every hour of the last 7 days, how long a request to its peers takes (a smoothed value and a histogram: <5, <20, <50, <100, <250, <500, <1000 ms, more), and how fast it computes.
+  struct NodeStat { long long first = 0, last = 0, session_start = 0; double online_s = 0, lat_ms = 0, speed = 0; long sessions = 0, lat_n = 0; unsigned hist[8] = {0, 0, 0, 0, 0, 0, 0, 0}; long long hour_id[168]; float hour_s[168]; NodeStat() { for (int i = 0; i < 168; i++) { hour_id[i] = -1; hour_s[i] = 0; } } };
+  std::map<std::string, NodeStat> nledger_; bool ledger_dirty_ = false, ledger_loaded_ = false; double ledger_saved_ = 0;
+  static int lat_bucket(double ms) { static const double lim[7] = {5, 20, 50, 100, 250, 500, 1000}; for (int i = 0; i < 7; i++) if (ms < lim[i]) return i; return 7; }
+  void ledger_note(const std::string& nm, const Node& n, bool a, double dt) {   // (mu_ held; once per pass of the leader's loop)
+    const long long wall = unix_s(); NodeStat& L = nledger_[nm]; if (L.first == 0) { L.first = wall; ledger_dirty_ = true; }
+    if (a && L.session_start == 0) { L.session_start = wall; L.sessions++; ledger_dirty_ = true; } else if (!a && L.session_start != 0) { L.session_start = 0; ledger_dirty_ = true; }
+    if (a) { L.last = wall; L.online_s += dt; const long long h = wall / 3600; const int k = (int)(h % 168); if (L.hour_id[k] != h) { L.hour_id[k] = h; L.hour_s[k] = 0; } L.hour_s[k] += (float)dt; L.speed += (n.bench - L.speed) * std::min(1.0, dt / 120.0);
+      std::vector<double> v; for (auto& [peer, ms] : n.rtt) { auto it = nodes.find(peer); if (it != nodes.end() && alive(it->second) && ms > 0) v.push_back(ms); }
+      if (!v.empty()) { std::sort(v.begin(), v.end()); const double med = v[v.size() / 2]; L.lat_ms = L.lat_n == 0 ? med : L.lat_ms + (med - L.lat_ms) * std::min(1.0, dt / 60.0); L.lat_n++; L.hist[lat_bucket(med)]++; }
+      ledger_dirty_ = true; }
+  }
+  double ledger_avail(const NodeStat& L, int hours) const {   // the share of the last `hours` hours (but no more than the node has existed) it was online
+    const long long wall = unix_s(), cur = wall / 3600; double on = 0; for (int i = 0; i < 168; i++) if (L.hour_id[i] >= 0 && L.hour_id[i] > cur - hours && L.hour_id[i] <= cur) on += L.hour_s[i];
+    const double span = std::min((double)hours * 3600.0, std::max(60.0, (double)(wall - L.first))); return std::min(1.0, on / span);
+  }
+  double ledger_p95(const NodeStat& L) const { unsigned tot = 0; for (unsigned c : L.hist) tot += c; if (!tot) return 0; static const double up[8] = {5, 20, 50, 100, 250, 500, 1000, 2000}; unsigned acc = 0; for (int i = 0; i < 8; i++) { acc += L.hist[i]; if (acc >= 0.95 * tot) return up[i]; } return up[7]; }
+  Json ledger_json(const std::string& nm, const NodeStat& L) const {
+    Json h = Json::array(); for (unsigned c : L.hist) h.push((double)c);
+    return Json::object().set("id", nm).set("label", net::disp(nm)).set("first_seen", (double)L.first).set("last_seen", (double)L.last).set("sessions", (double)L.sessions).set("online_s", L.online_s).set("session_s", L.session_start ? (double)(unix_s() - L.session_start) : 0.0)
+      .set("availability_24h", std::round(ledger_avail(L, 24) * 10000) / 10000).set("availability_7d", std::round(ledger_avail(L, 168) * 10000) / 10000).set("rtt_ms", std::round(L.lat_ms * 10) / 10).set("rtt_p95_ms", ledger_p95(L)).set("rtt_histogram", h).set("speed", std::round(L.speed * 10) / 10);
+  }
+  Json ledger_node_json(const std::string& nm) const { auto it = nledger_.find(nm); if (it == nledger_.end()) return Json::object(); const NodeStat& L = it->second; return Json::object().set("first_seen", (double)L.first).set("sessions", (double)L.sessions).set("session_s", L.session_start ? (double)(unix_s() - L.session_start) : 0.0).set("availability_24h", std::round(ledger_avail(L, 24) * 10000) / 10000).set("availability_7d", std::round(ledger_avail(L, 168) * 10000) / 10000).set("rtt_ms", std::round(L.lat_ms * 10) / 10).set("rtt_p95_ms", ledger_p95(L)); }
+  Json ledger_all() { std::lock_guard<std::mutex> lk(mu_); Json a = Json::array(); for (auto& [nm, L] : nledger_) { Json j = ledger_json(nm, L); auto it = nodes.find(nm); j.set("state", it != nodes.end() && alive(it->second) ? "alive" : "offline"); a.push(j); } return Json::object().set("nodes", a).set("at", (double)unix_s()); }
+  void ledger_save() {   // (mu_ held) every minute when something changed: atomically, so a crash never leaves half a file
+    if (!ledger_dirty_ || now() - ledger_saved_ < 60) return; ledger_saved_ = now(); ledger_dirty_ = false; const long long wall = unix_s(); Json o = Json::object();
+    for (auto it = nledger_.begin(); it != nledger_.end();) { if (it->second.last > 0 && wall - it->second.last > 90LL * 86400) { it = nledger_.erase(it); continue; } const NodeStat& L = it->second; Json hs = Json::array(); for (int i = 0; i < 168; i++) if (L.hour_id[i] >= 0) hs.push(Json::array().push((double)L.hour_id[i]).push((double)L.hour_s[i]));
+      Json h = Json::array(); for (unsigned c : L.hist) h.push((double)c);
+      o.set(it->first, Json::object().set("first", (double)L.first).set("last", (double)L.last).set("online_s", L.online_s).set("lat_ms", L.lat_ms).set("speed", L.speed).set("sessions", (double)L.sessions).set("lat_n", (double)L.lat_n).set("hist", h).set("hours", hs)); ++it; }
+    const std::string tmp = dir_ + "/ledger.json.tmp"; { std::ofstream f(tmp); f << o.dump(); } os::rename(tmp, dir_ + "/ledger.json");
+  }
+  void ledger_load() {
+    std::ifstream f(dir_ + "/ledger.json"); if (!f) return; std::string txt((std::istreambuf_iterator<char>(f)), {}); Json o; try { o = Json::parse(txt); } catch (std::exception&) { return; }
+    for (auto& [id, j] : o.o) { NodeStat L; L.first = (long long)j.get("first").num(); L.last = (long long)j.get("last").num(); L.online_s = j.get("online_s").num(); L.lat_ms = j.get("lat_ms").num(); L.speed = j.get("speed").num(); L.sessions = (long)j.get("sessions").num(); L.lat_n = (long)j.get("lat_n").num();
+      for (size_t i = 0; i < 8 && i < j.get("hist").a.size(); i++) L.hist[i] = (unsigned)j.get("hist").a[i].num(); for (auto& e : j.get("hours").a) if (e.a.size() == 2) { const long long hid = (long long)e.a[0].num(); const int k = (int)(hid % 168); L.hour_id[k] = hid; L.hour_s[k] = (float)e.a[1].num(); }
+      nledger_[id] = L; }   // (session_start stays 0: whoever is alive again counts as a new session - the leader was not there to see how the old one ended)
+  }
   struct PartInfo { long long at = 0; long updates = 0; double tokens = 0; }; std::map<std::string, PartInfo> part_info_;   // per part (an expert "e3", "router", "base"): when it was last trained, how many updates and tokens so far - each expert has its own version
   int serve_experts_m_ = 0; std::map<int, std::vector<float>> tok_table_;   // GATEWAY: with serve_experts_m_ > 0 a request is answered with the experts its prompt needs most (from the profile's token table), the others are not asked
   std::string expertmap_; Json expert_summary_;   // what each expert is expert in (synczero experts profile --post): the whole map (which chunks go to which expert) and a short summary for the status
@@ -436,7 +474,8 @@ class Master {
     if (training_ && now() - training_beat_.load() > trainer_silence_s()) { training_ = false; log("TRAINING mode off: the trainer has been silent for %d s (the disk copies are the served model again)", trainer_silence_s()); }   // a trainer that died must not leave the swarm in training mode
     { std::lock_guard<std::mutex> lk(mu_); double t = now(); c = cfg; sd = seed;
       const double adt = std::min(30.0, std::max(0.0, t - avail_t_)); avail_t_ = t;   // (seconds since the last pass; a long stall of the leader must not count as an absence of everyone)
-      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) * std::min(1.0, adt / avail_tau_s_); }   // availability: a three-day moving average of "was there" in real time (SYNCZERO_TEST_AVAIL_TAU_S shortens it for tests)
+      for (auto& [nm, n] : nodes) { bool a = t - n.last < 4.0; if (a != n.was_alive) { log("node %s is now %s", net::disp(nm).c_str(), a ? "ALIVE" : "DEAD"); n.was_alive = a; } n.pending = 0; n.avail += ((a ? 1.0 : 0.0) - n.avail) * std::min(1.0, adt / avail_tau_s_); ledger_note(nm, n, a, adt); }   // availability: a three-day moving average of "was there" in real time (SYNCZERO_TEST_AVAIL_TAU_S shortens it for tests)
+      if (!ledger_loaded_) { ledger_loaded_ = true; ledger_load(); } ledger_save();
       update_epoch_locked();
       std::map<std::string, int> planned; int pending = 0;
       // AUTOMATIC REPLICATION (v0.8.1; `ctl replication auto [MAX]`, on by default, saved with the swarm): while the swarm is small, every node that can hold the WHOLE model comfortably (three times its size - weights and
@@ -752,6 +791,7 @@ class Master {
   Json parts_json() { Json a = Json::array(); for (auto& [name, p] : part_info_) a.push(Json::object().set("part", name).set("at", (double)p.at).set("updates", (double)p.updates).set("tokens", p.tokens)); return a; }
   void set_serve_experts(int m) { std::lock_guard<std::mutex> lk(mu_); if (m < 0) m = 0; if (m != serve_experts_m_) { serve_experts_m_ = m; dirty_ = true; log("serving with %s", m ? ("the " + std::to_string(m) + " experts a prompt needs most (the others are not asked)").c_str() : "all experts"); } }
   int serve_experts() { std::lock_guard<std::mutex> lk(mu_); return serve_experts_m_; }
+  std::string nodes_ledger() { return ledger_all().dump(); }
   std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); load_tok_table_locked(j); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
@@ -1349,7 +1389,7 @@ class Master {
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
       nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("address", n.host + ":" + std::to_string(n.port)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
-          .set("last_seen_s_ago", now() - n.last).set("shards", shs).set("snapshot_sets", sts)
+          .set("last_seen_s_ago", now() - n.last).set("history", ledger_node_json(nm)).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
           .set("hw_threads", (int)n.cores).set("load1", n.load1).set("fs_free_bytes", n.fs_free).set("fs_total_bytes", n.fs_total)
           .set("cache_hits", n.hits).set("cache_misses", n.misses).set("prefetch_loads", n.prefetched).set("evictions", n.evictions)
@@ -1471,6 +1511,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
     if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
+    if (method == "GET" && path == "/nodes/ledger") { out = m_.nodes_ledger(); return true; }
     if (method == "GET" && path == "/data/expertmap") { out = m_.expertmap(); return true; }
     if (method == "POST" && path == "/admin/update") { try { int cd = 200; out = m_.admin_update(body, cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/update") { out = m_.update_package(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"no release in this swarm\"}"; return true; }

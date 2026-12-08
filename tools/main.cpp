@@ -1125,21 +1125,12 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
     if (!yes("Join it?", true)) { printf("Then give the address of the swarm to join (HOST:PORT of its leader), or leave it empty to cancel.\n"); const std::string ad = ask("Address", ""); if (ad.empty()) return {}; a.push_back("--master"); a.push_back(ad); }
   } else {
     printf("%s\n", found.empty() ? "No swarm announces itself on this network." : "");
-    const std::string what = ask("[c] create a NEW swarm here (this computer becomes its first node), [a] give the ADDRESS of a swarm to join, [w] just wait for one to appear on the network", found.empty() ? "c" : "a");
+    const std::string what = ask("[a] give the ADDRESS of the swarm to join, [w] just wait for it to appear on the network (there is only ONE swarm)", "a");
     if (what[0] == 'a' || what[0] == 'A') {
       printf("A swarm on the INTERNET is joined through one of its nodes that everybody can reach (its owner gives you HOST:PORT; this computer needs no open port: it takes part through that node).\nA swarm on a network you can reach directly is joined with the address of its leader.\n");
       const std::string ad = ask("Address of the swarm (HOST:PORT)", ""); if (ad.empty()) return {};
       const bool inet = yes("Is that the address of a node on the internet (others reach this computer only through it)?", true);
       a.push_back(inet ? "--join" : "--master"); a.push_back(ad); }
-    else if (what[0] == 'c' || what[0] == 'C') {
-      printf("\nThe model starts small and grows by itself as the swarm gets more room. Its shape (it can be left as it is):\n");
-      const std::string d = ask("  width of the model (d)", "128"), layers = ask("  layers", "4"), heads = ask("  attention heads (must divide the width)", "4"), ctx = ask("  context length", "128"), rep = ask("  copies of every piece (replication)", "2");
-      const std::string arch = ask("  block architecture: llama (rotary positions, SwiGLU, like today's open models) or classic", "llama"); const int hn = atoi(heads.c_str());
-      const std::string kvh = arch == "llama" ? ask("  key/value heads (fewer than the attention heads: less memory per conversation; must divide them)", hn > 1 && hn % 2 == 0 ? std::to_string(hn / 2) : heads) : "";
-      a.push_back("--new"); for (auto& kv : std::vector<std::pair<const char*, std::string>>{{"--d", d}, {"--layers", layers}, {"--heads", heads}, {"--ctx", ctx}, {"--replication", rep}, {"--arch", arch}}) { a.push_back(kv.first); a.push_back(kv.second); }
-      if (!kvh.empty() && kvh != heads) { a.push_back("--kv-heads"); a.push_back(kvh); }
-      printf("\nThe swarm's OWNER KEY will be written to %s/owner.key: whoever holds that file can train, push to and administer the swarm. Keep a copy somewhere safe.\n", dir.c_str());
-    }
   }
   printf("\nThis is what will be started (you can run exactly this line yourself any time):\n\n    %s\n\n", line_of(a).c_str());
   if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str()); else printf("The settings are saved: next time `synczero` alone starts this node without asking; `synczero setup` asks again.\n");
@@ -1254,14 +1245,29 @@ static std::string seed_python(const std::string& log) {
 static std::vector<std::string> seed_launch() {
   namespace fs = std::filesystem; const bool tty = os::is_tty(0); const std::string home = auth::home_dir(), dir = opt("--dir", home + "/.synczero/seed"), work = home + "/.synczero/seedwork", log = home + "/.synczero/seed-setup.log"; std::error_code ec;
   fs::create_directories(home + "/.synczero", ec);
-  printf("\nsynczero seed - the first node of a swarm\n\nThis computer becomes the SEED: it creates the swarm, holds the whole model, trains it, and is the address the others join.\n"
-         "It will use at most half of its CPU threads, half of its memory and half of its free disk. It learns a tokenizer from text it fetches from Hugging Face (Wikipedia, FineWeb-Edu, Cosmopedia: licenses CC BY-SA / GFDL, ODC-By, Apache-2.0)\n"
-         "and keeps feeding the swarm with more of it as there is room. The owner's key (who may train and administer the swarm) is written to %s/owner.key: keep a copy. Nothing is started at login.\n\n", dir.c_str()); fflush(stdout);
+  printf("\nsynczero seed - the owner's computer, the seed of the swarm\n\nThis computer is the SEED: it holds the whole model, trains it, is the address the others join, and feeds the swarm with text from Hugging Face (Wikipedia, FineWeb-Edu, Cosmopedia: licenses CC BY-SA / GFDL, ODC-By, Apache-2.0) as there is room.\n"
+         "It will use at most half of its CPU threads, half of its memory and half of its free disk. The owner's key (who may train and administer the swarm) is %s/owner.key: keep a copy. Nothing is started at login.\n\n", dir.c_str()); fflush(stdout);
   if (!has_flag("--yes") && !getenv("SYNCZERO_YES")) {
     if (!tty) { fprintf(stderr, "Not started: there is no terminal to ask in. Add --yes (or set SYNCZERO_YES=1) to say that this is fine.\n"); return {}; }
     printf("Press Enter to set it up (or Ctrl-C to cancel): "); fflush(stdout); std::string l; if (!std::getline(std::cin, l)) return {};
   }
-  if (fs::exists(dir + "/owner.key") && fs::exists(seeds::dir() + "/node.conf")) { std::vector<std::string> saved; std::string when; if (read_conf(saved, when)) { printf("This computer is a seed already (%s): starting it.\n", dir.c_str()); return saved; } }
+  {   // THERE IS ONE SWARM (the owner's Raspberry Pi leads it): a seed that already holds it is ADOPTED - the automatic parts (fixed ports, the public address, the corpus feed) are added to its saved settings, nothing is created.
+    std::vector<std::string> saved; std::string when; const bool have_conf = read_conf(saved, when); std::string sdir = opt("--dir", ""); if (sdir.empty() && have_conf) for (size_t i = 0; i + 1 < saved.size(); i++) if (saved[i] == "--dir") sdir = saved[i + 1];
+    if (sdir.empty()) sdir = dir; const bool has_swarm = fs::exists(sdir + "/swarm.id") || fs::exists(sdir + "/master-state/master.txt");
+    if (has_swarm) {
+      std::vector<std::string> a2; bool conf_is_this = false; if (have_conf) for (size_t i = 0; i + 1 < saved.size(); i++) if (saved[i] == "--dir" && fs::path(saved[i + 1]).lexically_normal() == fs::path(sdir).lexically_normal()) conf_is_this = true;
+      if (conf_is_this) a2 = saved; else { const unsigned hw2 = std::max(1u, std::thread::hardware_concurrency()); const size_t ram2 = mem_total_bytes(); std::error_code e2; const auto sp2 = fs::space(sdir, e2); seedup::Budget b2 = seedup::budget_for(hw2, ram2, e2 ? 0 : (size_t)sp2.available);
+        a2 = {"node", "--always-on", "--force-quota", "--dir", sdir, "--threads", opt("--threads", std::to_string(b2.threads)), "--ram", opt("--ram", std::to_string(b2.ram)), "--disk", opt("--disk", std::to_string(b2.disk))}; }
+      auto has = [&](const char* f) { return std::find(a2.begin(), a2.end(), f) != a2.end(); }; auto add2 = [&](const char* f, const std::string& v) { if (!has(f)) { a2.push_back(f); if (!v.empty()) a2.push_back(v); } };
+      a2.erase(std::remove(a2.begin(), a2.end(), std::string("--new")), a2.end());   // (this swarm exists: no restart of this computer may ever create another)
+      add2("--port", opt("--port", "7100")); add2("--control-port", opt("--control-port", "7000")); add2("--http-port", opt("--http-port", "7080"));
+      std::string adv = opt("--advertise", ""); if (adv.empty()) adv = seedup::known_public_address(); if (!adv.empty()) add2("--advertise", adv);
+      if (!has("--feed")) { printf("Python with pyarrow, for the corpus feed ...\n"); fflush(stdout); const std::string py = seed_python(log); if (!py.empty()) { a2.push_back("--feed"); add2("--feed-piece", opt("--feed-piece", "64M")); add2("--feed-python", py); } else printf("(no python with pyarrow: the corpus feed is left off; see %s)\n", log.c_str()); }
+      printf("This computer holds the swarm (%s): it is adopted, nothing is created. It will run with the fixed ports, its public address and the corpus feed:\n\n    %s\n\n", sdir.c_str(), line_of(a2).c_str());
+      if (!write_conf(a2)) printf("(could not save the settings in %s)\n", conf_path().c_str()); return a2;
+    }
+    if (!has_flag("--new")) { fprintf(stderr, "There is no swarm in %s. There is only ONE swarm, and it exists already: this computer joins it with a plain `synczero` (or `synczero join`). A new swarm is only ever started on purpose, as a recovery: docs/RECOVERY.md.\n", sdir.c_str()); return {}; }
+  }
   { printf("Looking for a swarm on this network first (a few seconds): there is only one swarm, and a seed never starts a second ...\n"); fflush(stdout); const auto seen = beacon::discover(3.5, false);
     std::string mine; { std::ifstream f(dir + "/swarm.id"); f >> mine; }
     for (auto& i : seen) if (mine.empty() || i.swarm_id != mine) { fprintf(stderr, "A swarm already announces itself on this network (%.8s, its leader is at %s:%d). There is only ONE swarm: this computer joins it (plain `synczero`, or `synczero join %s:%d`) instead of creating another.\n"
@@ -1579,6 +1585,12 @@ int main(int argc, char** argv) {
       }
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "experts") { const bool all = A[k + 2] == "all"; printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"experts\":") + (all ? "0" : std::to_string(atoi(A[k + 2].c_str()))) + "}").c_str()); return 0; }   // answer each request with the experts its prompt needs most (the profile says which), the others are not asked; `all`: every expert
       if (what == "serve" && k + 2 < A.size() && A[k + 1] == "int8" && (A[k + 2] == "on" || A[k + 2] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/serve", std::string("{\"int8\":") + (A[k + 2] == "on" ? "true" : "false") + "}").c_str()); return 0; }   // serve the model from its int8 copies (default) or in float32
+      if (what == "nodes") {   // synczero ctl [HOST:HTTP] nodes [--json]: what the leader has seen of every node by its ID - when it came, how often it came back, how much of the last day and week it was online, how long a request to its peers takes, how fast it computes
+        const std::string raw = http_call(addr, "GET", "/nodes/ledger"); if (has_flag("--json")) { printf("%s\n", raw.c_str()); return 0; }
+        const Json l = Json::parse(raw); printf("%-10s %-8s %-17s %8s %9s %7s %7s %9s %9s %9s\n", "node", "state", "first seen", "sessions", "this one", "up 24h", "up 7d", "rtt ms", "rtt p95", "speed");
+        for (auto& n : l.get("nodes").a) { char fs[24] = "-"; const time_t t = (time_t)n.get("first_seen").num(); struct tm tmv; if (t > 0 && os::local_time(t, &tmv)) strftime(fs, sizeof fs, "%Y-%m-%d %H:%M", &tmv); const double ss = n.get("session_s").num();
+          printf("%-10s %-8s %-17s %8ld %9s %6.1f%% %6.1f%% %9.1f %9.0f %9.1f\n", n.get("label").s.c_str(), n.get("state").s.c_str(), fs, (long)n.get("sessions").num(), ss > 0 ? dur(ss).c_str() : "-", 100 * n.get("availability_24h").num(), 100 * n.get("availability_7d").num(), n.get("rtt_ms").num(), n.get("rtt_p95_ms").num(), n.get("speed").num()); }
+        return 0; }
       if (what == "int8gate") {   // synczero ctl [HOST:HTTP] int8gate [on | off]: serve an int8 copy only after it was measured against its float32 original (the seed does that daily)
         if (k + 1 < A.size() && (A[k + 1] == "on" || A[k + 1] == "off")) { printf("%s\n", auth::admin_call(addr, "/admin/int8gate", std::string("{\"mode\":\"") + A[k + 1] + "\"}").c_str()); return 0; }
         const Json g = Json::parse(http_call(addr, "GET", "/status")).get("serving").get("int8_gate"); printf("int8 gate: %s; last measured version %ld: float32 %.4f, int8 %.4f bits per byte (%+.2f%%): %s\n", g.get("on").b ? "ON" : "off", (long)g.get("version").num(), g.get("f32_bpb").num(), g.get("int8_bpb").num(), 100 * g.get("gap").num(), g.get("version").num() < 0 ? "never measured" : g.get("ok").b ? "approved" : "rejected"); return 0; }
