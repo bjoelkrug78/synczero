@@ -21,6 +21,7 @@
 #include "webdoor.hpp"
 #include "aggregator.hpp"
 #include "expert_profile.hpp"
+#include "seeds.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -1189,6 +1190,40 @@ static bool require_verified_numerics() {
   return false;
 }
 
+// ---- a plain start with nothing set up: no questions (docs/ZERO-CONFIG.md) ----------------------------------------------------------------------------------------------------------------------
+// The notice a computer gets before it lends itself (shown once; accepted with Enter in a terminal, or by --yes / SYNCZERO_YES=1 where there is none).
+static bool consent_given(bool tty) {
+  const std::string cf = seeds::dir() + "/consent"; if (std::filesystem::exists(cf) || has_flag("--yes") || getenv("SYNCZERO_YES")) { if (!std::filesystem::exists(cf)) { std::error_code ec; std::filesystem::create_directories(seeds::dir(), ec); std::ofstream(cf) << "accepted\n"; } return true; }
+  printf("\nsynczero - a language model that lives on many computers\n\n"
+         "Starting this lends part of this computer to a shared model. It will use at most half of this computer's CPU threads, half of its memory and half of its free disk, only while the program runs;\n"
+         "it keeps pieces of the model under %s, and sends and receives them over the network (other computers in the swarm see this computer's address). Nothing is started at login.\n"
+         "Stop it any time with Ctrl-C (or close the window); remove everything by deleting %s.\n\n", seeds::dir().c_str(), seeds::dir().c_str()); fflush(stdout);
+  if (!tty) { fprintf(stderr, "Not started: there is no terminal to ask in. Start it once in a terminal, or add --yes (or set SYNCZERO_YES=1) to say that this is fine.\n"); return false; }
+  printf("Press Enter to start (or Ctrl-C to cancel): "); fflush(stdout); std::string l; if (!std::getline(std::cin, l)) return false;
+  std::error_code ec; std::filesystem::create_directories(seeds::dir(), ec); std::ofstream(cf) << "accepted\n"; return true;
+}
+// Look for the swarm until one answers: the local network, then the seeds (the owner's, the built-in ones, the peers remembered last time). Never creates a swarm. Returns the arguments of the node to start.
+static std::vector<std::string> auto_launch(bool tty) {
+  if (!consent_given(tty)) return {};
+  printf("synczero: looking for the swarm (local network, then the seeds). Ctrl-C stops.\n"); fflush(stdout);
+  for (int round = 0, wait = 5;; round++) {
+    { const auto seen = beacon::discover(3.0, false); if (seen.size() == 1) { const std::string t = seen[0].ctl_host + ":" + std::to_string(seen[0].ctl_port); printf("Found the swarm on the local network at %s.\n", t.c_str()); auto a = quick_join(t, false); if (!a.empty()) return a; } }
+    for (auto& cand : seeds::candidates()) {
+      std::string host; int port = 0; if (!seeds::host_port(cand, host, port)) continue;
+      const int fd = net::dial_tcp(host, port, 1500); if (fd < 0) continue; sock::close(fd);   // (quick and polite: only an address that answers is tried for real)
+      printf("A seed answers: %s\n", cand.c_str()); fflush(stdout); auto a = quick_join(cand, false); if (!a.empty()) return a;
+    }
+    printf("%s: no swarm reachable yet (not on this network, no seed answers). Trying again in %d s.%s\n", round == 0 ? "synczero" : "synczero", wait, round == 0 ? " The seeds: synczero seeds" : ""); fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::seconds(wait)); wait = std::min(60, wait * 2);
+  }
+}
+// synczero seeds [add TARGET | remove TARGET]: where this computer looks for the swarm.
+static int cmd_seeds() {
+  if (A.size() >= 3 && A[1] == "add") { printf(seeds::add_user_seed(A[2]) ? "added %s to %s\n" : "%s is already in %s\n", A[2].c_str(), seeds::user_file().c_str()); return 0; }
+  if (A.size() >= 3 && A[1] == "remove") { printf(seeds::remove_user_seed(A[2]) ? "removed %s\n" : "%s is not in %s\n", A[2].c_str(), seeds::user_file().c_str()); return 0; }
+  printf("Where this computer looks for the swarm, in this order (after the local network):\n"); int n = 0; for (auto& s : seeds::candidates()) printf("  %d. %s\n", ++n, s.c_str());
+  printf("Add one: synczero seeds add HOST | HOST:PORT | synczero://HOST:PORT/KEY   (file: %s)\n", seeds::user_file().c_str()); return 0;
+}
 int main(int argc, char** argv) {
   update::remember_args(argc, argv);   // (a node that updates itself starts the same command again)
   fm::set_default_fp_state();   // round to nearest, no flush-to-zero: what the arithmetic of the swarm assumes (src/fmath.hpp)
@@ -1200,9 +1235,11 @@ int main(int argc, char** argv) {
   if (A.empty() || A[0] == "setup") {   // no arguments: this is a node - start the one set up before, or ask what this machine may give
     const bool again = !A.empty(); std::vector<std::string> saved; std::string when;
     if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: synczero setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
-    else if (!again && !os::is_tty(0)) { fprintf(stderr, "synczero takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: synczero node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
+    else if (!again) { A = auto_launch(os::is_tty(0)); if (A.empty()) return 1; }   // (nothing set up here: no questions - docs/ZERO-CONFIG.md; `synczero setup` asks them)
+    else if (false) { fprintf(stderr, "synczero takes part in a swarm of computers that together hold a language model.\nRun it in a terminal without arguments and it asks how much of this machine it may use (disk, memory, CPU threads), or give the command yourself: synczero node --disk 8G --ram 1G --threads 2 (README.md, \"Getting started\").\n"); return 2; }
     else { try { A = interactive_setup(std::cin, os::is_tty(0)); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; } if (A.empty()) return 0; }
   }
+  if (!A.empty() && A[0] == "seeds") return cmd_seeds();
   if (A.size() >= 2 && A[0] == "service") return service_cmd(A[1]);
   if (A.size() == 1 && A[0] == "service") return service_cmd("");
   if (has_flag("--punch")) os::set_env("SYNCZERO_PUNCH", "1");   // hole punching (direct connections between nodes behind routers, with the relay as go-between): off unless asked for - README, "The router"

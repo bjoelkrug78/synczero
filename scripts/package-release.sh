@@ -46,7 +46,8 @@ This is an early research prototype of a language model that lives on many volun
 
  1. Open a terminal in this folder.
  2. Run it with nothing after it:        ./synczero
-    It explains what a node is, asks how much disk, memory and CPU THREADS this machine may give (it never uses more than you say), finds the swarm on your network - or offers to
+    A short notice says what it lends of this computer (at most half of its CPU threads, memory and free disk; where it keeps its pieces; how to stop and remove it): press Enter. It then finds the swarm by itself
+    (this network, then the seeds), joins it, saves that and starts. Next time ./synczero alone starts the same node again. ("./synczero setup" asks the old questions; "./synczero seeds" shows where it looks.) Stop it with Ctrl-C.
     create one - saves your answers and starts. Next time ./synczero alone starts the same node again without asking ("./synczero setup" asks again). Stop it with Ctrl-C.
  3. Talk to the model through the node:  ./synczero ask "The swarm "      (or: ./synczero chat)
  4. ./synczero version  says which build is running and which version of the arithmetic it computes. Every build of one version computes exactly the same bits, on any CPU: machines

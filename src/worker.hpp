@@ -47,6 +47,7 @@
 #include "gateway.hpp"
 #include "grow.hpp"
 #include "intent.hpp"
+#include "seeds.hpp"
 #include "islands.hpp"
 #include "json.hpp"
 #include "signals.hpp"
@@ -139,7 +140,7 @@ class Worker {
       relay_host = relays[0].first; relay_port = relays[0].second;
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
-    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_expert_profile(); supervise_backups();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_expert_profile(); supervise_peers(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -574,6 +575,22 @@ class Worker {
         if (rc == 0) { { std::ofstream f(stamp + ".tmp"); f << (long)wall << "\n"; } os::rename(stamp + ".tmp", stamp); fprintf(stderr, "[worker %s] the experts were profiled (%s/expertprofile.log); next in %.4g h\n", net::disp(o_.name).c_str(), o_.dir.c_str(), o_.expert_profile_every_h); }
         else { retry_at = wall + 900; fprintf(stderr, "[worker %s] the expert profile could not run (exit %d, see %s/expertprofile.log): again in 15 minutes\n", net::disp(o_.name).c_str(), rc, o_.dir.c_str()); }
         fflush(stderr);
+      }
+    }).detach();
+  }
+  // The PEERS list (src/seeds.hpp): every half hour this node writes down the nodes of the swarm that can be reached from outside (a public address), so that a start of this computer when no seed answers has others to try.
+  void supervise_peers() {
+    if (getenv("SYNCZERO_NO_PEERS")) return;
+    std::thread([this] {
+      for (int tick = 0;; tick++) {
+        for (int i = 0; i < (tick == 0 ? 120 : 3600); i++) { { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) return; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+        std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
+        try {
+          const Json st = Json::parse(net::http_call(http, "GET", "/status")); std::vector<std::string> v; auto pub = [](const std::string& hp) { const size_t c = hp.rfind(':'); return c != std::string::npos && !hp.empty() && !net::private_address(hp.substr(0, c)) && hp.rfind("127.", 0) != 0; };
+          const std::string api = st.get("master").get("address").s; if (pub(api)) v.push_back(api);
+          for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; if (pub(a) && std::find(v.begin(), v.end(), a) == v.end()) v.push_back(a); }
+          if (!v.empty()) seeds::save_peers(v);
+        } catch (std::exception&) {}
       }
     }).detach();
   }
