@@ -3,7 +3,7 @@
 name: arm64
 on:
   push:
-    branches: [main, v0.8.1, v0.9]
+    branches: [main, v0.8.1, v0.9, v0.9.3]
   workflow_dispatch:
 jobs:
   build:
