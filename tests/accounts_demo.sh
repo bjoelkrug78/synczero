@@ -3,6 +3,7 @@
 #   1) a browser identity (X-Swarm-Web) from another machine has no tokens: HTTP 402, /account shows 0
 #   2) the owner credits it: the question is answered, the balance drops by what was used (unused tokens come back)
 #   3) the leader's own machine and, with lan-free on, a private-network machine are not charged; with it off they are not exempt
+unset SYNCZERO_FREE_ASKS
 export SYNCZERO_BEACON_PORT=${SYNCZERO_BEACON_PORT:-47317}
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=${T:-$HERE/build/synczero}; D=${D:-/tmp/swarm_accounts}
 DIMS="--d 64 --heads 4 --layers 3 --ctx 32"; fail=0; NP=()

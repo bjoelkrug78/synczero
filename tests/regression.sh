@@ -8,6 +8,8 @@ SRC=${REG_SRC:-$(cd "$(dirname "$0")/.." && pwd)}; REG=${REG:-/tmp/synczero_regr
 rm -rf "$REG"; mkdir -p "$R" "$REG/logs"; git -C "$SRC" archive "$REF" | tar -x -C "$R" || exit 1; git -C "$SRC" rev-parse "$REF" > "$REG/commit"
 export SYNCZERO_NO_INT8=1   # (the demos that compare the swarm's answers with a float32 model must not depend on whether the int8 serving copies were ready yet; tests/int8_demo.sh switches them on)
 export SYNCZERO_NO_HELPERS=1   # (v0.8.1: replication is automatic and a standing run uses every complete copy by default; the demos that compare the swarm bit for bit with one machine, or count copies, must not depend on that: tests/helpers_demo.sh switches it on)
+export SYNCZERO_FREE_ASKS=1   # (v0.9.2: questions cost tokens a node has earned; the demos that ask the swarm questions must not depend on that: tests/accounts_demo.sh unsets this)
+export SYNCZERO_NO_GEOIP=1
 export SYNCZERO_NO_UPNP=1   # (no demo ever asks a real router to forward a port; tests/upnp_demo.sh uses a fake gateway and unsets it)
 res() { echo "$1" | tee -a "$REG/results.txt"; }
 cd "$R" && mkdir build && cd build && (cmake .. -DCMAKE_CXX_COMPILER="${CXX:-$(command -v clang++ || command -v g++)}" > "$REG/logs/cmake.log" 2>&1 && make -j8 > "$REG/logs/make.log" 2>&1) || { res "FAIL build"; echo done >> "$REG/results.txt"; exit 1; }

@@ -7,6 +7,7 @@
 // Safeguards (this port may face the internet): an optional shared code (--web-code; sent as ?code= / X-Code), a limit on the body, a limit on connections and on pushes per address, and an update whose size
 // is far out of line with the recent ones (or not a number) is refused before it reaches the outer step.
 #pragma once
+#include "geoip.hpp"
 #include <atomic>
 #include <cmath>
 #include <deque>
@@ -92,13 +93,17 @@ template <class H> class WebDoor {
     }
     reply(fd, 404, "not found");
   }
+  std::string with_helpers(const std::string& arr) {
+    std::string pts; { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); std::set<std::string> seen; for (auto& kv : seen_) if (t - kv.second < o_.active_s) { geoip::Place p = geoip::shared().get(kv.first); if (!p.known) continue; char b[200]; snprintf(b, sizeof b, "{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"%s\",\"browser\":true}", p.lat, p.lon, p.name.c_str()); if (seen.insert(b).second) pts += (pts.empty() ? "" : ",") + std::string(b); } }
+    if (pts.empty()) return arr; if (arr.size() < 3 || arr.back() != ']') return "[" + pts + "]";
+    return arr.substr(0, arr.size() - 1) + "," + pts + "]"; }
   int active_helpers_unlocked() { return active_helpers(); }
   // What the page shows before anybody starts: the size of the model, the work done so far, and how many helpers sent something lately (distinct addresses, last 5 minutes; no address leaves this process).
   std::string stats() {
     const Config& c = h_.config(); double params = 0; for (auto& sp : model_specs(c)) params += (double)spec_numel(sp); size_t active = 0; const double t = now_s();
     { std::lock_guard<std::mutex> lk(mu_); for (auto& kv : last_push_) if (t - kv.second < 300) active++; }
     char b[300]; snprintf(b, sizeof b, "{\"parameters\":%.0f,\"version\":%ld,\"arrivals\":%ld,\"tokens\":%.0f,\"helpers_now\":%zu,\"active\":%d,\"trainer\":%s,\"loss\":[", params, h_.version(), h_.arrivals(), h_.tokens(), active, active_helpers_unlocked(), o_.trainer_running && o_.trainer_running() ? "true" : "false"); std::string o = b;
-    { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < loss_.size(); i++) { char v[24]; snprintf(v, sizeof v, "%s%.3f", i ? "," : "", (double)loss_[i]); o += v; } } o += "],\"nodes\":"; { std::lock_guard<std::mutex> lk(mu_); if (o_.nodes_fn && now_s() - nodes_at_ > 30) { nodes_at_ = now_s(); try { nodes_cache_ = o_.nodes_fn(); } catch (std::exception&) {} } o += nodes_cache_; } return o + "}";
+    { std::lock_guard<std::mutex> lk(mu_); for (size_t i = 0; i < loss_.size(); i++) { char v[24]; snprintf(v, sizeof v, "%s%.3f", i ? "," : "", (double)loss_[i]); o += v; } } o += "],\"nodes\":"; { std::lock_guard<std::mutex> lk(mu_); if (o_.nodes_fn && now_s() - nodes_at_ > 30) { nodes_at_ = now_s(); try { nodes_cache_ = o_.nodes_fn(); } catch (std::exception&) {} } o += with_helpers(nodes_cache_); } return o + "}";
   }
   // The update must decode, hold only finite numbers, and not be o_.outlier_x times larger than the median of the recent accepted ones.
   bool plausible(const std::string& payload, bool q8, double& norm, const std::string& part) {

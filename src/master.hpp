@@ -30,6 +30,7 @@
 #include "auth.hpp"
 #include "budget.hpp"
 #include "accounts.hpp"
+#include "geoip.hpp"
 #include "crypto.hpp"
 #include "data.hpp"
 #include "intent.hpp"
@@ -1081,6 +1082,8 @@ class Master {
     if (!w.member) { ad.ok = false; ad.code = 403; ad.message = "the swarm is used by running a node of it: start one on this machine (synczero node --disk .. --ram .. --threads ..) and talk to its API address, or use `synczero ask`"; return ad; }
     double pc; { std::lock_guard<std::mutex> lk(mu_); pc = policy_.prompt_cost; }
     if (active_.load() >= kMaxActive) { ad.ok = false; ad.code = 429; ad.message = "the swarm is serving as many requests as it can: try again in a moment"; ad.retry_after = 2; return ad; }
+    static const bool free_all = [] { const char* e = getenv("SYNCZERO_FREE_ASKS"); return e && *e && std::string(e) != "0"; }();   // (tests only: every question is free)
+    if (free_all) w.kind = Who::Unlimited;
     ad.cost = std::max(1, max_tokens) + pc * prompt_tokens; ad.who = (int)w.kind; ad.key = w.key;
     if (w.kind == Who::Node) {   // a participant pays from its token account (src/accounts.hpp): what it earned by helping to train
       double rem = 0; const bool ok = accounts_.spend(w.key, ad.cost, rem); char b[200]; snprintf(b, sizeof b, "x-tokens-remaining: %.0f\r\n", rem); ad.headers = b;
@@ -1450,7 +1453,8 @@ class Master {
       (a ? listed_alive : listed_dead)++;
       Json shs = Json::array(); for (auto& [s, v] : n.shards) shs.push(s);
       Json sts = Json::array(); for (auto& [s, vs] : n.sets) for (long v : vs) sts.push(s + "@" + std::to_string(v));   // published snapshot sets this node holds
-      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("address", n.host + ":" + std::to_string(n.port)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc).set("lat", n.has_loc ? n.lat : 0.0).set("lon", n.has_loc ? n.lon : 0.0).set("place", n.place).set("address", n.host + ":" + std::to_string(n.port))
+      const geoip::Place gp = n.has_loc ? geoip::Place() : geoip::shared().get(n.host);
+      nj.push(Json::object().set("name", nm).set("label", net::disp(nm)).set("address", n.host + ":" + std::to_string(n.port)).set("state", a ? "alive" : "dead").set("trainer", n.trainer).set("always_on", n.always_on).set("version", n.ver).set("availability", std::round(n.avail * 1000) / 1000).set("rtt_ms", rtt_json(n)).set("located", n.has_loc || gp.known).set("lat", n.has_loc ? n.lat : gp.lat).set("lon", n.has_loc ? n.lon : gp.lon).set("place", n.has_loc ? n.place : gp.name).set("place_auto", !n.has_loc && gp.known).set("address", n.host + ":" + std::to_string(n.port))
           .set("quota_bytes", n.quota).set("used_bytes", n.used).set("free_bytes", n.quota ? (long)n.quota - (long)n.used : -1L)
           .set("last_seen_s_ago", now() - n.last).set("history", ledger_node_json(nm)).set("shards", shs).set("snapshot_sets", sts)
           .set("ram_quota_bytes", n.ram_quota).set("ram_weights_bytes", n.ram_weights).set("ram_kv_bytes", n.ram_kv).set("ram_weight_capacity_bytes", n.ram_wcap).set("rss_bytes", n.rss)
