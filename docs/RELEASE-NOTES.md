@@ -5,6 +5,7 @@
 - **The helper page has a question panel** that shows the balance and spends from it.
 - **The monitoring dashboard's chat panel works from anywhere** (it uses its own browser ID, so it needs tokens too).
 - Everybody is charged, the owner and the leader's own machine too (they pay from the account of the node on that machine, which earns by training). `ctl budget owner-free on` and `lan-free on` switch the exemptions back on. `synczero ctl accounts [credit ID N] [--json]`, `ctl budget earn-rate F | prompt-cost F | lan-free on|off`.
+- **Automatic location.** A node without `--location` asks a free geo-IP service (ip-api.com, plain HTTP) where its own internet connection is - so a node behind a home router is placed too - and tells the leader the rounded place (0.1 degree, about 11 km); the leader does the same lookup for the browsers that help (their addresses go to that service, nowhere else; private addresses are never looked up). `--location` overrides it; `SYNCZERO_NO_GEOIP=1` turns it off.
 - Limits: updates forwarded by an aggregator credit the aggregator, not the browsers; nothing has run on the real Pi yet.
 
 ---

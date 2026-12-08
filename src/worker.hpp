@@ -12,6 +12,7 @@
 //   of the last position, else n*d floats.
 #pragma once
 #include "os.hpp"
+#include "geoip.hpp"
 #include <fcntl.h>
 #include <malloc.h>
 #include <signal.h>
@@ -286,9 +287,16 @@ class Worker {
     std::string name; for (const char* c = nm; *c; c++) { if (*c == ' ') name += '_'; else if ((unsigned char)*c >= 0x80 || isalnum((unsigned char)*c) || *c == '_' || *c == '-' || *c == '.') name += *c; }
     char b[64]; snprintf(b, sizeof b, "%.1f,%.1f,", std::round(la * 10) / 10, std::round(lo * 10) / 10); return std::string(b) + (name.empty() ? "-" : name.substr(0, 60));
   }
+  std::mutex loc_mu_;
+  std::string loc_get() { std::lock_guard<std::mutex> lk(loc_mu_); return loc_token_; }
+  void loc_auto() {   // no --location: ask the geo-IP service where this node's own internet connection is (the service sees the router's public address; nothing about the node is sent)
+    if (loc_token_ != "-" || !geoip::enabled()) return;
+    std::thread([this] { for (int tries = 0; tries < 6; tries++) { geoip::Place p; try { p = geoip::parse(net::http_call(geoip::host(), "GET", "/json/?fields=status,lat,lon,city,countryCode")); } catch (std::exception&) {}
+      if (p.known) { char b[160]; snprintf(b, sizeof b, "%.1f,%.1f,%s", p.lat, p.lon, p.name.empty() ? "-" : p.name.c_str()); std::lock_guard<std::mutex> lk(loc_mu_); loc_token_ = b; return; }
+      for (int i = 0; i < 300; i++) std::this_thread::sleep_for(std::chrono::seconds(1)); } }).detach(); }
   void note_once(const std::string& msg) { static std::mutex m; static std::map<std::string, double> seen; std::lock_guard<std::mutex> lk(m); const double t = now_s(); auto it = seen.find(msg); if (it != seen.end() && t - it->second < 600) return; seen[msg] = t; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), msg.c_str()); fflush(stderr); }
   void init_update() {
-    loc_token_ = parse_location(o_.location); upd_root_ = update::install_root(); const char* e = getenv("SYNCZERO_AUTOUPDATE");
+    loc_token_ = parse_location(o_.location); loc_auto(); upd_root_ = update::install_root(); const char* e = getenv("SYNCZERO_AUTOUPDATE");
     if (!o_.autoupdate || (e && std::string(e) == "off")) { upd_root_.clear(); printf("[worker %s] automatic updates are switched off\n", net::disp(o_.name).c_str()); return; }
     if (upd_root_.empty()) { printf("[worker %s] this program is not a release install (no START-HERE.txt next to it): it does not update itself\n", net::disp(o_.name).c_str()); return; }
     std::error_code ec; fs::create_directories(o_.dir + "/update", ec); update::cleanup_old(upd_root_);
@@ -1396,7 +1404,7 @@ class Worker {
     l << ' ' << std::thread::hardware_concurrency() << ' ' << (long)(la0 * 100) << ' ' << (size_t)(sec ? 0 : sp.available) << ' ' << (size_t)(sec ? 0 : sp.capacity) << ' ' << (unsigned long)sd.st_dev;
     std::string lh; int lp;
     { std::lock_guard<std::mutex> lk(lmu_); lh = leader_host_; lp = leader_port_; l << ' ' << leader_term_ << ' ' << seq_ << ' ' << (o_.eligible ? 1 : 0); }
-    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : prob_active_.load() ? 3 : upd_staged_.load() ? 1 : 0) << ' ' << loc_token_ << ' ' << formats::kProto();   // (the last word: the protocol this program speaks)   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
+    l << ' ' << written_24h() << ' ' << write_budget_ << ' ' << api_bound_ << ' ' << crypto::hex(node_key_.pk, 32) << ' ' << (long)(bench_ * 10) << ' ' << trainer_state_.load() << ' ' << (o_.always_on ? 1 : 0) << ' ' << numerics_class() << ' ' << update::running_version() << ' ' << (upd_rejected_.load() ? 2 : prob_active_.load() ? 3 : upd_staged_.load() ? 1 : 0) << ' ' << loc_get() << ' ' << formats::kProto();   // (the last word: the protocol this program speaks)   // (the arithmetic this build does: the swarm is one class, see numerics.hpp)   // (the port of this node's dashboard: the master lists it)
     auto r = net::rpc(lh, lp, l.str(), &pl, 500, 2000);
     if (r.ok) { on_leader_reply(r); sync_tokenizer(); }
     static double last_warn = 0; double t = now_s();

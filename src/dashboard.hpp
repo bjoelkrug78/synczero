@@ -71,7 +71,7 @@ function drawMap(s){
   placed.forEach(function(x){var p=pos[x.label||x.name];var c=sv('circle',{cx:p.x,cy:p.y,r:4,fill:x.state==='alive'?'var(--ok)':'var(--bad)',stroke:'var(--bg)','stroke-width':1.2},m);
     sv('title',{},c).textContent=(x.label||x.name)+(x.place?' · '+x.place.replace(/_/g,' '):'')+' · '+(x.state||'')+(x.version?' · '+x.version:'');
     var gk=x.lat.toFixed(1)+','+x.lon.toFixed(1),g=groups[gk];if(g&&g[0]===x){var names={};g.forEach(function(y){if(y.place)names[y.place.replace(/_/g,' ')]=1});var nm=Object.keys(names)[0];if(nm)sv('text',{x:p.x+(g.length>1?10:6),y:p.y+3,'font-size':9,fill:'var(--fg)'},m).textContent=nm+(g.length>1?' \u00d7'+g.length:'')}});
-  $('mapnote').textContent=placed.length+' of '+nodes.length+' nodes say where they are'+(unplaced.length?' (not placed: '+unplaced.join(', ')+'; start a node with --location LAT,LON[,NAME])':'')+' · links: the round trips the nodes measured - green under 20 ms, amber under 100 ms, red above · dashed blue: the route of a request';
+  $('mapnote').textContent=placed.length+' of '+nodes.length+' nodes say where they are'+(unplaced.length?' (not placed: '+unplaced.join(', ')+'; a node places itself by its internet address, or start it with --location LAT,LON[,NAME])':'')+' · links: the round trips the nodes measured - green under 20 ms, amber under 100 ms, red above · dashed blue: the route of a request';
 }
 function render(s){
   try{drawMap(s)}catch(e){$('mapnote').textContent='map error: '+e}
