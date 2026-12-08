@@ -35,7 +35,23 @@ namespace swarm::islands {
 // A standing run in OUTER mode takes no corpus and computes no gradient: every step is the next ARRIVAL of an island - its pseudo-gradient, split by shard and staged on the shard's holders (OUTERSTAGE: the Nesterov step
 // with its momentum in the shard's .opt), committed with the same TCOMMIT as training. So it has the lease on the training mode, the working state in the workers' RAM, snapshots (the model is served at the last one),
 // repair of a torn commit and recovery after a change of leader - all of the trainer's. The island front (src/islands.hpp, HolderFront) is where arrivals come from and replies go to.
-struct OuterArrival { std::string payload, fmt, peer; long base = 0; double tokens = 0; long members = 1; /* an aggregator sends the mean of this many helpers */ std::string part = "all"; bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
+// WHO DID THE WORK behind an arrival that an aggregator combined: "who=tokens|who=tokens" (who: a node key of 64 hex characters or "web:" + a browser ID). Only an aggregator
+// (a pusher that is not itself a browser) may attribute; the tokens are scaled so that they never add up to more than the arrival's own tokens.
+inline bool attr_who_ok(const std::string& w) { if (w.size() == 64) { for (char c : w) if (!isxdigit((unsigned char)c)) return false; return true; } return w.rfind("web:", 0) == 0 && w.size() >= 12 && w.size() <= 68 && net::valid_web_id(w.substr(4)); }
+inline std::string make_attr(const std::map<std::string, double>& m) { std::string o; size_t n = 0; for (auto& kv : m) { if (kv.second < 1 || !attr_who_ok(kv.first) || ++n > 64) continue; char b[32]; snprintf(b, sizeof b, "=%.0f", kv.second); o += (o.empty() ? "" : "|") + kv.first + b; } return o; }
+inline std::vector<std::pair<std::string, double>> parse_attr(const std::string& s, double cap) {
+  std::vector<std::pair<std::string, double>> r; double sum = 0; size_t i = 0;
+  while (i < s.size() && r.size() < 64) { size_t j = s.find('|', i); if (j == std::string::npos) j = s.size(); const std::string e = s.substr(i, j - i); i = j + 1; const size_t q = e.rfind('='); if (q == std::string::npos) continue;
+    const std::string w = e.substr(0, q); const double t = atof(e.c_str() + q + 1); if (!attr_who_ok(w) || !(t >= 1) || t > 1e12) continue; r.push_back({w, t}); sum += t; }
+  if (sum > cap && sum > 0) for (auto& x : r) x.second *= cap / sum;
+  return r;
+}
+// Tell the token accounts who earned `tokens` (x `w`): the contributors named by an aggregator, or else the pusher itself.
+inline void credit_who(const std::function<void(const std::string&, double)>& on_earn, const std::string& peer, const std::string& attr, double tokens, double w) {
+  if (!on_earn) return; if (!attr.empty() && peer.rfind("web:", 0) != 0) { const auto r = parse_attr(attr, tokens); if (!r.empty()) { for (auto& x : r) on_earn(x.first, x.second * w); return; } }
+  on_earn(peer, tokens * w);
+}
+struct OuterArrival { std::string attr;  /* who did the work, when an aggregator combined it (see attr_who_ok) */  std::string payload, fmt, peer; long base = 0; double tokens = 0; long members = 1; /* an aggregator sends the mean of this many helpers */ std::string part = "all"; bool weighted = false; /* several arrivals already combined and weighted by the front: the trainer applies it at scale 1 */ };
 struct OuterFeed {
   virtual ~OuterFeed() {}
   virtual bool next(OuterArrival& a, int wait_ms) = 0;                                                     // the next arrival, in the order they came (waits up to wait_ms)
@@ -69,14 +85,14 @@ class Coordinator {
     if (cmd == "HELLO") { std::string id; is >> id; std::lock_guard<std::mutex> lk(mu_); out = tok_; log("island " + id + " (" + peer.substr(0, 16) + ") joined at version " + std::to_string(version_)); return "OK " + std::to_string(c_.vocab) + " " + std::to_string(c_.d) + " " + std::to_string(c_.layers) + " " + std::to_string(c_.heads) + " " + std::to_string(c_.ctx) + " " + ffs(c_) + " " + std::to_string(version_); }
     if (cmd == "PULL") { std::lock_guard<std::mutex> lk(mu_); out = pack_weights(c_, [&](const std::string& n) { return (const float*)w_(n); }); long unit = 0; const std::string part = plan.assign(unit); return "OK " + std::to_string(version_) + " " + part + " " + std::to_string(unit); }
     if (cmd == "PUSH") {
-      long base = -1, members = 1; std::string fmt, part = "all"; double tokens = 0; is >> base >> fmt >> tokens >> members >> part; if (members < 1) members = 1; if (!valid_part(c_, part)) return "ERR unknown part: " + part; Tensors d;
+      long base = -1, members = 1; std::string fmt, part = "all"; double tokens = 0; std::string attr; is >> base >> fmt >> tokens >> members >> part >> attr; if (members < 1) members = 1; if (!valid_part(c_, part)) return "ERR unknown part: " + part; Tensors d;
       if (fmt != "f32" && !(fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       if (!decode_delta(c_, payload, fmt == "q8", d, part)) return "ERR the pseudo-gradient has the wrong size for this model";
       std::lock_guard<std::mutex> lk(mu_); if (base < 0 || base > version_) return "ERR unknown base version";
       const long stale = version_ - base; if (max_stale > 0 && stale > max_stale) { char eb[160]; snprintf(eb, sizeof eb, "arrival from %.16s refused: it started %ld outer steps ago (limit %ld)", peer.c_str(), stale, max_stale); log(eb); return "ERR stale: your weights are " + std::to_string(stale) + " outer steps old (the limit is " + std::to_string(max_stale) + "): pull again"; }
       const float scale = ((float)members / n_) * stale_weight(stale, alpha_);
       for (auto& [n, dv] : d) outer_apply(w_(n), v_[n].data(), dv.data(), dv.size(), scale, lr_, mom_);
-      version_++; arrivals_++; tokens_ += tokens; plan.credit(part, tokens); if (on_earn) on_earn(peer, tokens * stale_weight(stale, alpha_));
+      version_++; arrivals_++; tokens_ += tokens; plan.credit(part, tokens); credit_who(on_earn, peer, attr, tokens, stale_weight(stale, alpha_));
       char buf[200]; snprintf(buf, sizeof buf, "arrival %ld from %.16s (part %s): base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, peer.c_str(), part.c_str(), base, stale, scale, tokens, version_); log(buf);
       if (!delta_dir.empty()) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(base) + "-" + fmt + ".bin", std::ios::binary); f.write(payload.data(), (std::streamsize)payload.size()); }
       return "OK " + std::to_string(version_) + " " + std::to_string(stale) + " " + std::to_string(scale);
@@ -156,7 +172,7 @@ class HolderFront : public OuterFeed {
       out = cache_; long unit = 0; const std::string part = plan.assign(unit); return "OK " + std::to_string(cache_ver_) + " " + part + " " + std::to_string(unit);
     }
     if (cmd == "PUSH") {
-      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens >> p->a.members >> p->a.part; if (p->a.members < 1) p->a.members = 1; if (!valid_part(c_, p->a.part)) return "ERR unknown part: " + p->a.part; p->a.payload = payload; p->a.peer = peer;
+      auto p = std::make_shared<Pending>(); is >> p->a.base >> p->a.fmt >> p->a.tokens >> p->a.members >> p->a.part >> p->a.attr; if (p->a.members < 1) p->a.members = 1; if (!valid_part(c_, p->a.part)) return "ERR unknown part: " + p->a.part; p->a.payload = payload; p->a.peer = peer;
       if (p->a.fmt != "f32" && !(p->a.fmt == "q8" && allow_q8)) return "ERR format: float32 only - training is float32 everywhere, int8 is for inference only";
       { Tensors d; if (!decode_delta(c_, payload, p->a.fmt == "q8", d, p->a.part)) return "ERR the pseudo-gradient has the wrong size for this model"; }
       std::unique_lock<std::mutex> lk(mu_); q_.push_back(p); cv_.notify_all();
@@ -197,7 +213,7 @@ class HolderFront : public OuterFeed {
   }
   void applied(const OuterArrival& a, long version, long stale, float scale) override {
     if (!a.weighted) plan.credit(a.part, a.tokens);
-    if (on_earn) { if (a.weighted) { for (auto& p : curv_) on_earn(p->a.peer, p->a.tokens * p->sw0); } else on_earn(a.peer, a.tokens * stale_weight(stale, alpha)); }
+    if (on_earn) { if (a.weighted) { for (auto& p : curv_) credit_who(on_earn, p->a.peer, p->a.attr, p->a.tokens, p->sw0); } else credit_who(on_earn, a.peer, a.attr, a.tokens, stale_weight(stale, alpha)); }
     std::lock_guard<std::mutex> lk(mu_); committed_ = version; const long members = curv_.empty() ? 1 : (long)curv_.size(); arrivals_ += members; tokens_ += a.tokens;
     char buf[200]; if (a.weighted) snprintf(buf, sizeof buf, "batch of %ld arrival(s) from %.16s (arrivals so far %ld): %.0f tokens -> version %ld", members, a.peer.c_str(), arrivals_, a.tokens, version); else snprintf(buf, sizeof buf, "arrival %ld from %.16s: base %ld, stale %ld, weight %.4f, %.0f tokens -> version %ld", arrivals_, a.peer.c_str(), a.base, stale, (double)scale, a.tokens, version); log(buf);
     if (!delta_dir.empty() && !a.weighted) { std::ofstream f(delta_dir + "/delta-" + std::to_string(arrivals_) + "-" + std::to_string(a.base - start_) + "-" + a.fmt + ".bin", std::ios::binary); f.write(a.payload.data(), (std::streamsize)a.payload.size()); }

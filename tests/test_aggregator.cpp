@@ -35,6 +35,14 @@ int main() {
     bool all_ok = true; for (auto& r : rs) all_ok &= r.rfind("OK", 0) == 0; CHECK(all_ok); CHECK(co.version() == 1 && co.arrivals() == 1 && agg.pushes_upstream() == 1);   // six helpers, ONE step at the swarm
     const float mean = 0.1f * 3.5f; const float want = 1.f - 1.f * (mean + 0.5f * mean);   // v = x; w -= lr (x + mom v)
     CHECK(std::fabs(live.get("l0.norm1")[0] - want) < 1e-5); agg.stop(); }
+  // 2b) token accounts: the swarm credits the helpers BEHIND the aggregator (not the aggregator), by the work each did
+  { Mem live(c); live.w = g.w; islands::Coordinator co(c, [&](const std::string& n) { return live.get(n); }, 2, 1.0f, 0.0f, 0.5f); co.allow_any = true; std::map<std::string, double> earned; std::mutex em;
+    co.on_earn = [&](const std::string& who, double t) { std::lock_guard<std::mutex> lk(em); earned[who] += t; };
+    islands::Aggregator agg([&](const std::string& line, const std::string& pl, std::string& out) { return co.handle(line, pl, std::string(64, 'c'), out); }, 0.4); agg.allow_any = true; agg.expect = [] { return 2; }; std::string err; CHECK(agg.start(err));
+    const std::string wk = "web:abcd1234efgh", nk(64, 'd'); std::string r1, r2; std::thread a([&] { std::string o; r1 = agg.handle("ISLAND PUSH 0 f32 100", delta_of(c, 0.1f), wk, o); }), b([&] { std::string o; r2 = agg.handle("ISLAND PUSH 0 f32 300", delta_of(c, 0.3f), nk, o); }); a.join(); b.join();
+    CHECK(r1.rfind("OK", 0) == 0 && r2.rfind("OK", 0) == 0); std::lock_guard<std::mutex> lk(em);
+    CHECK(earned.size() == 2 && std::fabs(earned[wk] - 100) < 1e-6 && std::fabs(earned[nk] - 300) < 1e-6 && !earned.count(std::string(64, 'c')));
+    agg.stop(); }
   // 3) a tree: three helpers -> aggregator A -> aggregator B (with one more helper) -> the swarm; the swarm sees one update from four helpers
   { Mem live(c); live.w = g.w; std::string seen; islands::Coordinator co(c, [&](const std::string& n) { return live.get(n); }, 4, 1.0f, 0.0f, 0.5f); co.allow_any = true;
     islands::Aggregator B([&](const std::string& line, const std::string& pl, std::string& out) { if (line.rfind("ISLAND PUSH", 0) == 0) seen = line; return co.handle(line, pl, "B", out); }, 0.4); B.allow_any = true; B.expect = [] { return 2; }; std::string err; CHECK(B.start(err));

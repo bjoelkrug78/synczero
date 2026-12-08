@@ -1,3 +1,14 @@
+## synczero v0.9.3
+
+**Token accounts: the loose ends, and protection against junk.**
+- **An aggregator's work is credited to the helpers behind it.** The aggregator tells the swarm who did how much (`who=tokens`, only from a pusher that is not a browser; the amounts are scaled so that they never exceed the update's own tokens), so browsers behind an aggregator earn tokens like those that push directly.
+- **Account recovery.** The helper page can show a recovery link (`/helper?id=...`): open it on any browser or device to use the same account. It is a secret: anybody with it can spend the tokens.
+- **Junk protection at the browser door:** an update that changes nothing is refused; five refused updates (not a number, far larger than the recent median, or empty) shut that address out of earning for an hour; the tokens a browser claims for a push are capped at 5000 per second since its last push; a browser account earns at most 100000 tokens per hour. Refused updates earn nothing and never reach the model.
+- Tests: `test_attr` (attribution rules), `test_aggregator` (credit through an aggregator), `test_webdoor` (empty updates, strikes).
+- Not done: a held-out loss check of single updates (it costs compute), and the attribution is not kept across an aggregator restart (the day's updates are, their credit is not).
+
+---
+
 ## synczero v0.9.2
 
 **Tokens are earned.** The fair-use shares of tokens per second are gone. Every node and every browser starts at 0 tokens and earns them by helping to train: for each training token it contributes that the swarm integrates, it receives `earn-rate` (default 1.0) inference tokens. A question costs its answer length plus 0.25 per prompt token; what is not used is refunded. An empty account is refused with HTTP 402 (`insufficient_tokens`).

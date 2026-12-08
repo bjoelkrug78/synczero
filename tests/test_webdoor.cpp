@@ -54,6 +54,13 @@ int main(int argc, char** argv) {
   { islands::WebDoorOpts o2 = o; o2.min_push_gap_s = 30; const int l2 = net::listen_on("127.0.0.1", 0); const int p2 = net::bound_port(l2); std::atomic<bool> st2{false}; islands::WebDoor<islands::Coordinator> d2(co, o2); std::thread s2([&] { d2.run(l2, st2); });
     const std::string d = core.delta(false); const Resp a = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); const Resp b = http(p2, "POST", "/h/push?code=sesame", d, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 1\r\n"); (void)a; CHECK(b.code == 429);
     st2 = true; s2.join(); sock::close(l2); }
+  // junk protection: an update that changes nothing is refused (it earns nothing), and five refused updates in an hour shut that address out for the hour
+  { islands::WebDoorOpts o3 = o; o3.min_push_gap_s = 0; const int l3 = net::listen_on("127.0.0.1", 0); const int p3 = net::bound_port(l3); std::atomic<bool> st3{false}; islands::WebDoor<islands::Coordinator> d3(co, o3); std::thread s3([&] { d3.run(l3, st3); });
+    islands::Tensors z; CHECK(islands::decode_delta(c, core.delta(false), false, z)); for (auto& kv : z) for (auto& x : kv.second) x = 0.f;
+    std::string zp = islands::pack_weights(c, [&](const std::string& n) { return (const float*)z.at(n).data(); }); const long before = co.version();
+    for (int i = 0; i < 5; i++) { const Resp r = http(p3, "POST", "/h/push?code=sesame", zp, "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 480\r\n"); CHECK(r.body.rfind("ERR refused", 0) == 0); }
+    CHECK(http(p3, "POST", "/h/push?code=sesame", core.delta(false), "X-Base: 0\r\nX-Fmt: f32\r\nX-Tokens: 480\r\n").code == 429); CHECK(co.version() == before);
+    st3 = true; s3.join(); sock::close(l3); }
   { const Resp r = http(port, "POST", "/h/push?code=sesame", core.delta(true), "X-Base: 0\r\nX-Fmt: q8\r\nX-Tokens: 1\r\n"); CHECK(r.body.rfind("ERR format: float32 only", 0) == 0); }   // int8 updates are refused: int8 is for inference only
   // the text a visitor trains on depends on the part it was given: the door asks text_fn for the part (cached), an unknown part gets "all"
   { Config m = c; m.experts = 4; m.topk = 2; std::map<std::string, std::vector<float>> w2; for (auto& sp : model_specs(m)) w2[sp.name].assign(spec_numel(sp), 0.f);
