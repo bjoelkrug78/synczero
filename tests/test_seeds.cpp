@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <unistd.h>
+#include "beacon.hpp"
 #include "seeds.hpp"
 using namespace swarm;
 static int fails = 0, checks = 0;
@@ -18,5 +19,13 @@ int main() {
   { std::vector<std::string> many; for (int i = 0; i < 40; i++) many.push_back("7.7.7." + std::to_string(i) + ":7100"); seeds::save_peers(many); CHECK(seeds::read_lines(seeds::peers_file()).size() == 16); }
   std::string h; int p = 0; CHECK(seeds::host_port("10.0.0.200", h, p) && h == "10.0.0.200" && p == 7080); CHECK(seeds::host_port("seed.example.org:7100", h, p) && h == "seed.example.org" && p == 7100);
   CHECK(seeds::host_port("synczero://1.2.3.4:7101/KEY", h, p) && h == "1.2.3.4" && p == 7101); CHECK(!seeds::host_port("", h, p));
+  // the beacon: a computer on the same network takes the address the announcement CAME FROM when the leader announces its public one (no way out through the router and back in)
+  { auto from = [](const char* ip) { sockaddr_in a{}; a.sin_family = AF_INET; inet_pton(AF_INET, ip, &a.sin_addr); return a; };
+    beacon::Info i; i.ctl_host = "76.103.39.114"; i.http_host = "76.103.39.114"; i.ctl_port = 7000; i.http_port = 7080; beacon::lan_view(i, from("10.0.0.200")); CHECK(i.ctl_host == "10.0.0.200" && i.http_host == "10.0.0.200" && i.ctl_port == 7000);
+    beacon::Info j; j.ctl_host = "76.103.39.114"; j.http_host = "76.103.39.114"; beacon::lan_view(j, from("8.8.8.8")); CHECK(j.ctl_host == "76.103.39.114");   // (a sender that is not on a private network: nothing changes)
+    beacon::Info k; k.ctl_host = "192.168.1.9"; k.http_host = "192.168.1.9"; beacon::lan_view(k, from("10.0.0.200")); CHECK(k.ctl_host == "192.168.1.9");   // (an announced private address stays as announced)
+    beacon::Info m; m.ctl_host = "76.103.39.114"; m.http_host = "other.example.org"; beacon::lan_view(m, from("10.0.0.200")); CHECK(m.ctl_host == "10.0.0.200" && m.http_host == "other.example.org"); }
+  // a node reaches its own advertised address directly
+  { setenv("SYNCZERO_SELF_ADDR", "76.103.39.114", 1); CHECK(net::self_route("76.103.39.114") == "127.0.0.1" && net::self_route("10.0.0.200") == "10.0.0.200"); unsetenv("SYNCZERO_SELF_ADDR"); }
   std::filesystem::remove_all(home); printf("%d checks, %d failed\n", checks, fails); return fails ? 1 : 0;
 }

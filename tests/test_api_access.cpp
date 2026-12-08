@@ -10,9 +10,10 @@ int main() {
   for (const char* ip : {"8.8.8.8", "172.32.0.1", "172.15.0.1", "100.64.0.1", "192.169.0.1", "203.0.113.7"}) CHECK(!net::private_address(ip));
   for (const char* ip : {"127.0.0.1", "192.168.0.7"}) for (const char* p : {"/ui", "/", "/v1/messages", "/metrics", "/status/full", "/status"}) CHECK(net::api_public_ok(ip, "GET", p));
   const std::string pub = "203.0.113.7";
-  for (const char* p : {"/status", "/health", "/update", "/tokenizer", "/data/manifest", "/status?x=1"}) CHECK(net::api_public_ok(pub, "GET", p));
+  for (const char* p : {"/status", "/health", "/update", "/tokenizer", "/data/manifest", "/status?x=1", "/ui", "/"}) CHECK(net::api_public_ok(pub, "GET", p));   // (the dashboard page only reads /status)
   for (const char* p : {"/data/holders", "/admin/update", "/admin/serve", "/admin/data/commit"}) CHECK(net::api_public_ok(pub, "POST", p));
-  for (const char* p : {"/ui", "/", "/v1/messages", "/v1/models", "/metrics", "/status/full", "/data/holders"}) CHECK(!net::api_public_ok(pub, "GET", p));
+  for (const char* p : {"/v1/messages", "/v1/models", "/metrics", "/status/full", "/data/holders", "/nodes/ledger"}) CHECK(!net::api_public_ok(pub, "GET", p));
+  setenv("SYNCZERO_UI_PUBLIC", "off", 1); CHECK(!net::api_public_ok(pub, "GET", "/ui") && !net::api_public_ok(pub, "GET", "/") && net::api_public_ok(pub, "GET", "/status")); unsetenv("SYNCZERO_UI_PUBLIC");
   for (const char* p : {"/v1/messages", "/v1/chat/completions", "/v1/completions"}) CHECK(!net::api_public_ok(pub, "POST", p));
   CHECK(!net::api_public_ok(pub, "DELETE", "/status"));
   setenv("SYNCZERO_API_PUBLIC", "open", 1); CHECK(net::api_public_ok(pub, "GET", "/ui") && net::api_public_ok(pub, "POST", "/v1/messages"));

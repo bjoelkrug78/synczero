@@ -28,9 +28,17 @@ inline int default_http_port() { return env_port("SYNCZERO_HTTP_PORT", 7080); }
 
 inline void nodelay(int fd) { int one = 1; sock::setopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); }  // small RPCs must not wait for delayed ACKs
 inline void set_timeout(int fd, int ms) { sock::set_timeout_ms(fd, ms); }   // (seconds and microseconds on Linux, a number of milliseconds on Windows: sock.hpp)
+// A node reaches ITS OWN advertised address directly: many home routers do not carry a connection from inside the network back to the router's own public address ("hairpin"), and a seed that advertises its public address would
+// otherwise fail to talk to itself (its trainer, its browser door, its corpus feed). The node sets SYNCZERO_SELF_ADDR to what it advertises; its child processes inherit it.
+inline std::string self_addr_file() { const char* h = getenv("HOME"); if (!h || !*h) h = getenv("USERPROFILE"); return h && *h ? std::string(h) + "/.synczero/self-addr" : std::string(); }
+inline std::string self_route(const std::string& host) {   // (the environment for the node and its children; the file for every other command typed on the same machine)
+  const char* e = getenv("SYNCZERO_SELF_ADDR"); if (e && *e) return host == e ? std::string("127.0.0.1") : host;
+  static const std::string fromfile = [] { std::string a; const std::string f = self_addr_file(); if (!f.empty()) { FILE* fp = fopen(f.c_str(), "r"); if (fp) { char b[128] = ""; if (fgets(b, sizeof b, fp)) a = b; fclose(fp); } } while (!a.empty() && (a.back() == '\n' || a.back() == '\r' || a.back() == ' ')) a.pop_back(); return a; }();
+  return !fromfile.empty() && host == fromfile ? std::string("127.0.0.1") : host;
+}
 inline int dial_tcp(const std::string& host, int port, int timeout_ms) {
   addrinfo hints{}, *res = nullptr; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
-  if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return -1;
+  if (getaddrinfo(self_route(host).c_str(), std::to_string(port).c_str(), &hints, &res) || !res) return -1;
   int fd = socket(res->ai_family, res->ai_socktype, 0);
   sock::set_nonblocking(fd, true);
   int r = connect(fd, res->ai_addr, res->ai_addrlen), err = 0;
@@ -98,6 +106,7 @@ inline bool private_address(const std::string& ip) {
 inline bool api_public_ok(const std::string& ip, const std::string& method, std::string path) {
   if (private_address(ip)) return true; const char* e = getenv("SYNCZERO_API_PUBLIC"); if (e && std::string(e) == "open") return true;
   const size_t q = path.find('?'); if (q != std::string::npos) path.resize(q);
+  if (method == "GET" && (path == "/ui" || path == "/")) { const char* u = getenv("SYNCZERO_UI_PUBLIC"); return !(u && std::string(u) == "off"); }   // the dashboard page: it only reads /status (public already); its chat box is not public
   if (method == "GET") return path == "/status" || path == "/health" || path == "/update" || path == "/tokenizer" || path == "/data/manifest" || path == "/data/expertmap";
   if (method == "POST") return path == "/data/holders" || path.rfind("/admin/", 0) == 0;
   return false;

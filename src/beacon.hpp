@@ -27,6 +27,12 @@ inline int port() { const char* e = getenv("SYNCZERO_BEACON_PORT"); return e && 
 inline bool disabled() { const char* e = getenv("SYNCZERO_BEACON"); return e && std::string(e) == "off"; }
 constexpr const char* kGroup = "239.255.42.99";
 
+// A leader that advertises its PUBLIC address announces that on the local network too; a computer on the same network must not go out through the router and back in ("hairpin"): it takes the address the announcement came
+// from. Only when the announced address is public and the sender is on a private network (so it is this network's own leader).
+inline void lan_view(Info& i, const sockaddr_in& from) {
+  char b[INET_ADDRSTRLEN] = ""; if (!inet_ntop(AF_INET, &from.sin_addr, b, sizeof b)) return; const std::string src = b; if (src.empty() || !net::private_address(src) || net::private_address(i.ctl_host)) return;
+  const std::string pub = i.ctl_host; i.ctl_host = src; if (i.http_host == pub) i.http_host = src;
+}
 inline std::string encode(const Info& i) {
   std::ostringstream o; o << "SYNCZERO2 " << i.swarm_id << ' ' << i.term << ' ' << i.ctl_host << ' ' << i.ctl_port << ' ' << i.http_host << ' ' << i.http_port;
   return o.str();
@@ -67,8 +73,8 @@ inline std::vector<Info> discover_all(double seconds) {
   sock::set_timeout_ms(s, 200);
   const auto end = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
   while (std::chrono::steady_clock::now() < end) {
-    char buf[512]; ssize_t n = sock::recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
-    Info i; if (!decode(buf, i)) continue;
+    char buf[512]; sockaddr_in from{}; socklen_t fl = sizeof from; ssize_t n = recvfrom(s, buf, sizeof buf - 1, 0, (sockaddr*)&from, &fl); if (n <= 0) continue; buf[n] = 0;
+    Info i; if (!decode(buf, i)) continue; lan_view(i, from);
     bool seen = false; for (auto& o : v) if (o.swarm_id == i.swarm_id && o.ctl_host == i.ctl_host && o.ctl_port == i.ctl_port) { o = i; seen = true; }
     if (!seen) v.push_back(i);
   }
@@ -88,8 +94,8 @@ inline std::vector<Info> discover(double seconds, bool early = true) {
   sock::set_timeout_ms(s, 200);
   auto t0 = std::chrono::steady_clock::now(), end = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds)), first = end;
   while (std::chrono::steady_clock::now() < std::min(end, first)) {
-    char buf[512]; ssize_t n = sock::recv(s, buf, sizeof buf - 1, 0); if (n <= 0) continue; buf[n] = 0;
-    Info i; if (!decode(buf, i)) continue;
+    char buf[512]; sockaddr_in from{}; socklen_t fl = sizeof from; ssize_t n = recvfrom(s, buf, sizeof buf - 1, 0, (sockaddr*)&from, &fl); if (n <= 0) continue; buf[n] = 0;
+    Info i; if (!decode(buf, i)) continue; lan_view(i, from);
     if (found.empty() && early) first = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);   // a moment to hear about other swarms too
     auto it = found.find(i.swarm_id); if (it == found.end() || i.term >= it->second.term) found[i.swarm_id] = i;
   }

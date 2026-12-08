@@ -125,7 +125,7 @@ class Worker {
       std::string mine = net::local_address_towards(o_.master_host, o_.master_port); if (mine.empty()) mine = "127.0.0.1";
       listen_host = mine.rfind("127.", 0) == 0 ? "127.0.0.1" : "0.0.0.0"; o_.host = mine;
     }
-    if (!o_.advertise.empty()) o_.host = o_.advertise;
+    if (!o_.advertise.empty()) { o_.host = o_.advertise; listen_host = "0.0.0.0"; os::set_env("SYNCZERO_SELF_ADDR", o_.advertise.c_str()); { const std::string f = net::self_addr_file(); if (!f.empty()) { std::error_code e0; fs::create_directories(fs::path(f).parent_path(), e0); std::ofstream(f) << o_.advertise << "\n"; } } }   // (an advertised node is meant to be reached from outside: every interface; and it reaches its own address directly)
     int ls = net::listen_on(listen_host, o_.port);
     if (ls < 0) { perror("worker listen"); exit(1); }
     o_.port = net::bound_port(ls);
@@ -186,7 +186,7 @@ class Worker {
     const upnp::Result r = upnp::map_port(o_.port, o_.port, 3600, upnp_options());
     if (!r.ok) { fprintf(stderr, "[worker %s] the router was not asked to forward port %d (%s)\n", net::disp(o_.name).c_str(), o_.port, r.why.c_str()); fflush(stderr); return; }
     forwarded_ = true; fprintf(stderr, "[worker %s] the router forwards port %d (%s): this node is reachable at %s:%d%s\n", net::disp(o_.name).c_str(), o_.port, r.method.c_str(), r.external_ip.c_str(), r.external_port, o_.relay.empty() ? "" : " - no relay needed"); fflush(stderr);
-    if (o_.advertise.empty() && !r.external_ip.empty()) { o_.advertise = r.external_ip; o_.host = r.external_ip; }
+    if (o_.advertise.empty() && !r.external_ip.empty()) { o_.advertise = r.external_ip; o_.host = r.external_ip; os::set_env("SYNCZERO_SELF_ADDR", r.external_ip.c_str()); { const std::string f = net::self_addr_file(); if (!f.empty()) { std::error_code e0; fs::create_directories(fs::path(f).parent_path(), e0); std::ofstream(f) << r.external_ip << "\n"; } } }
     o_.relay.clear();   // reached directly now
     std::vector<int> ports = {o_.port}; if (o_.ctl_port > 0) ports.push_back(o_.ctl_port); if (o_.http_map > 0) ports.push_back(o_.http_map);
     const std::string me = net::disp(o_.name); fwd_ = std::make_unique<upnp::Forwarder>(upnp_options()); fwd_->start(ports, [me](const std::string& m) { fprintf(stderr, "[worker %s] %s\n", me.c_str(), m.c_str()); fflush(stderr); });
@@ -540,7 +540,8 @@ class Worker {
     if (h != door_hold_.load()) { door_hold_ = h; fprintf(stderr, "[worker %s] %s\n", net::disp(o_.name).c_str(), h ? "a browser helper is here: the swarm's own training steps aside for it" : "no browser helper any more: the swarm's own training goes on"); fflush(stderr); }
     return h;
   }
-  bool swarm_ready_for_door(std::string& why) { std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) { why = "no leader"; return false; } try { return Json::parse(net::http_call(http, "GET", "/status")).get("health").s != "red"; } catch (std::exception& e) { why = e.what(); return false; } }
+  bool swarm_ready_for_door(std::string& why) { std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) { why = "no leader"; return false; } try { const Json st = Json::parse(net::http_call(http, "GET", "/status")); const std::string h = st.get("health").s; if (h != "green" && h != "yellow") return false;
+      for (auto& sh : st.get("shards").a) { bool fresh = false; for (auto& c : sh.get("copies").a) if (c.get("fresh").b) fresh = true; if (!fresh) { why = "shard " + sh.get("name").s + " has no fresh copy yet"; return false; } } return true; } catch (std::exception& e) { why = e.what(); return false; } }   // (green: every shard has its copies; yellow: every shard is there, a copy is missing; anything else - red, or no verdict yet at the very start - is not ready)
   // ---- the int8 quality gate (docs/DAYNIGHT.md): on the node that holds the owner key, every int8_gate_every_h hours (and shortly after the swarm first has a model and a corpus) a child process, `synczero int8 gate --enable`,
   // measures the int8 copy against the float32 model and tells the leader whether it may be served. A failure (no corpus yet, shards between versions) is tried again in 15 minutes.
   void supervise_int8_gate() {

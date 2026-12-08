@@ -1,3 +1,12 @@
+## synczero v0.9.1
+
+**Fixes for a seed behind a home router, and a better dashboard.** v0.9.0 is below; this release changes only what its first day on a real seed showed.
+- **A seed that advertises its public address reaches itself directly.** With `--advertise 76.103.39.114` the seed used to talk to its own leader through the router's public address; routers that do not carry a connection from inside back to their own public address ("hairpin") left the trainer, the browser door and the corpus feed unable to connect, so they ended over and over. A node now reaches its own advertised address through the loopback (`SYNCZERO_SELF_ADDR` for it and its children, `~/.synczero/self-addr` for every command typed on the same machine), an advertised node listens on every interface, and computers on the same network take the address a beacon announcement came from instead of the leader's public one.
+- **The browser door starts only when every shard has a fresh copy** (it used to start a moment too early and end once).
+- **Dashboard:** fixed the error on a swarm without experts ("null is not an object (evaluating 'ep.experts')"); the model size sits beside the parameters; separate panels for the **float32 training network** and the **int8 inference network** (date, version, step, what answers now); and the dashboard page itself is **public and read-only** from the internet (`http://ADDRESS:7080/ui`; it only reads `/status`, its chat box and the other private endpoints stay closed; `SYNCZERO_UI_PUBLIC=off` turns it off).
+
+---
+
 ## synczero v0.9.0
 
 **Start it, or open a web page - and it helps.** v0.9 is about taking part with nothing to set up: a plain `synczero` finds the swarm and joins it with half of the computer, a browser trains through a web page, and a swarm of hundreds of such helpers - merging by night what they learned by day - is something the design now carries. Formats are those of v0.8 (state 3, node 1, protocol 3, arithmetic portable-1): a v0.8.1 node and a v0.9 node are in one swarm without trouble.
