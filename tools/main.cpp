@@ -1127,8 +1127,6 @@ static std::vector<std::string> interactive_setup(std::istream& in, bool tty) {
   if (parse_size(disk) > 8000000000ull || parse_size(mem) > 1000000000ull) a.push_back("--force-quota");   // (asked for and given: more than the test-phase defaults)
   if (yes("Does this computer run around the clock (the swarm then keeps a copy of the whole model on it while it is small)?", false)) a.push_back("--always-on");
   if (!yes("May this node take the coordinator role when the swarm needs one (it must then be reachable and mostly on)?", true)) a.push_back("--no-master");
-  printf("\nWhere is this computer? Optional: the swarm shows it on its map and keeps requests short with it. A large city (Berlin, Tokyo, ...) or LAT,LON[,NAME] in degrees (only about 11 km of precision is kept; nothing is looked up\nor sent anywhere). Leave it empty to say nothing.\n");
-  for (;;) { const std::string w = ask("Place", ""); if (w.empty()) break; const std::string canon = places::parse(w); if (!canon.empty()) { a.push_back("--location"); a.push_back(canon); printf("  ok: %s\n", canon.c_str()); break; } printf("  I do not know '%s': a large city, or the coordinates like 52.5,13.4,Berlin\n", w.c_str()); }
   printf("\nLooking for a swarm on this network (a few seconds)...\n"); fflush(stdout);
   const auto found = beacon::discover(4.0, false);
   if (found.size() > 1) { printf("More than one swarm announces itself on this network: there must be only one. Stop the others, or give the address of the one to join.\n"); }

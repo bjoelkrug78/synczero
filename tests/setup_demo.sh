@@ -31,7 +31,6 @@ lots
 2
 n
 y
-Berlin
 y
 y
 ANS
@@ -43,8 +42,7 @@ grep -q "a number of threads, at least 1" $D/setup2.log && ok "0 threads was ask
 grep -q "create a NEW swarm" $D/setup2.log && bad "the questionnaire offered to create a swarm" || ok "it never offered to create a swarm (only ONE swarm)"
 CONF=$D/home2/.synczero/node.conf; [ -f $CONF ] && ok "the settings are saved: $(grep -v '^#' $CONF | tr '\n' ' ' | cut -c1-200)" || bad "no $CONF"
 grep -qx -- "--disk" $CONF && grep -qx "1G" $CONF && grep -qx "256M" $CONF && grep -qx -- "--threads" $CONF && grep -qx "2" $CONF && ! grep -qx -- "--new" $CONF && ok "with exactly the answers (1G disk, 256M memory, 2 threads), and no --new" || bad "wrong settings in $CONF"
-grep -qx -- "--location" $CONF && grep -qx "52.52,13.40,Berlin" $CONF && ok "the place was asked for, and 'Berlin' became 52.52,13.40,Berlin in the saved settings" || bad "no --location in $CONF"
-[ "$(status n1 | jget "[x['place'] for x in d['nodes'] if x['place']] ")" = "['Berlin']" ] && ok "and the node tells the swarm: Berlin" || bad "place in /status: $(status n1 | jget "[x['place'] for x in d['nodes']]")"
+! grep -qx -- "--location" $CONF && ok "no place was asked for: the node finds out where it is by itself" || bad "unexpected --location in $CONF"
 
 echo; echo "== 3) after a stop, synczero alone starts the second node again without a question"
 kill $P2 2>/dev/null
