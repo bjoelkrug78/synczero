@@ -77,7 +77,7 @@ grep -q "^Starting your node with the settings you chose on" $D/start3.log && ok
 grep -q "Where may the node keep" $D/start3.log && bad "it asked questions although the settings were saved" || ok "and asked nothing"
 [ "$(status n1 | jget "d['config']['d']")" = 64 ] && ok "it is the same swarm, with its model (width 64)" || bad "not the same swarm"
 
-echo; echo "== 4) nothing saved and no terminal: it does not hang"
+echo; echo "== 4) nothing saved and no terminal: it does not hang (it shows the notice and does not start until it is told that this is fine)"
 OUT=$(HOME=$D/home3 timeout 20 $T < /dev/null 2>&1); RC=$?
-[ $RC = 2 ] && echo "$OUT" | grep -q "Run it in a terminal without arguments" && ok "exit code 2 and: '$(echo "$OUT" | head -2 | tr '\n' ' ' | cut -c1-160)'" || bad "rc $RC '$OUT'"
+[ $RC = 1 ] && echo "$OUT" | grep -q "lends part of this computer" && echo "$OUT" | grep -q "Not started" && ok "exit code 1, the notice, and 'Not started: there is no terminal to ask in'" || bad "rc $RC '$OUT'"
 [ $fail = 0 ] && echo "PASS: synczero with no arguments asks what this machine may give and starts a node" || { echo "FAIL"; exit 1; }
