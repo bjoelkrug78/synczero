@@ -94,8 +94,8 @@ template <class H> class WebDoor {
     }
     reply(fd, 404, "not found");
   }
-  std::string with_helpers(const std::string& arr) {
-    std::string pts; { std::lock_guard<std::mutex> lk(mu_); const double t = now_s(); std::set<std::string> seen; for (auto& kv : seen_) if (t - kv.second < o_.active_s) { geoip::Place p = geoip::shared().get(kv.first); if (!p.known) continue; char b[200]; snprintf(b, sizeof b, "{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"%s\",\"browser\":true}", p.lat, p.lon, p.name.c_str()); if (seen.insert(b).second) pts += (pts.empty() ? "" : ",") + std::string(b); } }
+  std::string with_helpers(const std::string& arr) {   // (mu_ is held by the caller: stats)
+    std::string pts; { const double t = now_s(); std::set<std::string> seen; for (auto& kv : seen_) if (t - kv.second < o_.active_s) { geoip::Place p = geoip::shared().get(kv.first); if (!p.known) continue; char b[200]; snprintf(b, sizeof b, "{\"lat\":%.1f,\"lon\":%.1f,\"place\":\"%s\",\"browser\":true}", p.lat, p.lon, p.name.c_str()); if (seen.insert(b).second) pts += (pts.empty() ? "" : ",") + std::string(b); } }
     if (pts.empty()) return arr; if (arr.size() < 3 || arr.back() != ']') return "[" + pts + "]";
     return arr.substr(0, arr.size() - 1) + "," + pts + "]"; }
   int active_helpers_unlocked() { return active_helpers(); }

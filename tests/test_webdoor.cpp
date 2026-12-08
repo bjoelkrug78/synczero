@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
   CHECK(http(port, "GET", "/helper").code == 200); CHECK(http(port, "GET", "/helper").body == "<html>page</html>"); CHECK(http(port, "GET", "/helper.wasm").code == 404);   // (no wasm in the test directory)
   CHECK(http(port, "POST", "/h/hello").code == 403); CHECK(http(port, "POST", "/h/pull?code=wrong").code == 403);   // the code is needed for the model
   const Resp h = http(port, "POST", "/h/hello?code=sesame"); CHECK(h.code == 200); CHECK(h.line.rfind("OK 256 32 2 2 24 64 0", 0) == 0);
+  { const Resp st = http(port, "GET", "/h/stats"); CHECK(st.code == 200 && st.body.find("helpers_now") != std::string::npos && st.body.find("\"nodes\":[") != std::string::npos); }   // (the stats page answers: it once deadlocked on its own lock)
   const Resp t = http(port, "GET", "/h/text?code=sesame"); CHECK(t.code == 200 && t.body.size() == std::min(text.size(), o.text_bytes));
   islands::IslandCore core; std::string err; CHECK(core.init("256 32 2 2 24 64", "", t.body, "web-test", err));
   double first = 0; bool ok = true;
