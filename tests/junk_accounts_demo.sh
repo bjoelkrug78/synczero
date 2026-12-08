@@ -34,6 +34,7 @@ echo; echo "== it asks a question from its account"
 Q='{"max_tokens":8,"temperature":0,"messages":[{"role":"user","content":"hello swarm"}]}'
 C=$(curl -s -m 60 -o $D/ans.json -w '%{http_code}' -H "X-Id: $EARNER" -H 'content-type: application/json' -d "$Q" http://127.0.0.1:$HP/h/ask); B2=$(bal $EARNER)
 [ "$C" = 200 ] && [ "${B2:-0}" -lt "${B:-0}" ] && ok "answered (HTTP 200), balance $B -> $B2" || bad "ask HTTP $C, balance $B -> $B2: $(head -c 200 $D/ans.json)"
+sleep 3
 C=$(curl -s -m 60 -o $D/ans2.json -w '%{http_code}' -H "X-Id: $POOR" -H 'content-type: application/json' -d "$Q" http://127.0.0.1:$HP/h/ask)
 [ "$C" = 402 ] && ok "an account that never helped is refused: HTTP 402" || bad "poor ask HTTP $C: $(head -c 200 $D/ans2.json)"
 echo; echo "== junk earns nothing"
