@@ -48,6 +48,7 @@
 #include "grow.hpp"
 #include "intent.hpp"
 #include "seeds.hpp"
+#include "seedup.hpp"
 #include "islands.hpp"
 #include "json.hpp"
 #include "signals.hpp"
@@ -82,6 +83,7 @@ struct WorkerOpts {
   bool upnp = false;   // ask the router to forward this node's port (UPnP / NAT-PMP, src/upnp.hpp)
   double expert_profile_every_h = 24;   // on the seed, a swarm that has experts: every this many hours `synczero experts profile --post` says what each expert is expert in (the dashboard shows it, islands train experts on their chunks, the trainer splits an overloaded expert; 0 = never)
   double int8_gate_every_h = 24;   // the int8 quality gate on the seed (the node that holds the owner key): every this many hours it measures the int8 copy against the float32 model (--int8-gate-every; 0 = never)
+  bool feed = false; std::string feed_python, feed_piece = "64M";   // the seed feeds the swarm's corpus by itself (scripts/corpus_feed.py in the background; --feed, --feed-python, --feed-piece)
   int helper_port = 7300;   // the browser-helper door (src/webdoor.hpp) on the node that holds the owner key: 0 = none (--helper-port); the page files are web/ next to the program
   std::string backup_dir; double backup_every_h = 24; int backup_keep = 3; bool backup_corpus = false;   // scheduled backups (--backup-dir DRIVE[,DRIVE...] --backup-every HOURS --backup-keep N --backup-corpus): only on the node that holds the owner key
   bool always_on = false;   // this node runs around the clock (--always-on): the swarm keeps one copy of every shard on such a node - with one of them, the whole model (docs/DESIGN.md, "Where the whole model lives")
@@ -140,7 +142,7 @@ class Worker {
       relay_host = relays[0].first; relay_port = relays[0].second;
       o_.host = net::relay_address(relay_host, relay_port, crypto::hex(node_key_.pk, 32)); o_.eligible = false;   // (a node nobody can reach directly cannot lead)
     }
-    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_expert_profile(); supervise_peers(); supervise_backups();
+    init_election(); init_write_budget(); measure_speed(); supervise_trainer(); supervise_door(); supervise_int8_gate(); supervise_expert_profile(); supervise_peers(); supervise_corpus_feed(); supervise_backups();
     printf("[worker %s] %s:%d dir=%s | disk quota %s | RAM quota %s (dynamic split: KV <= %s, weights get the rest minus a %s reserve) policy=%s prefetch=%s threads=%d\n", net::disp(o_.name).c_str(), o_.host.c_str(), o_.port, o_.dir.c_str(),
            fmt(o_.disk_quota).c_str(), fmt(o_.ram_quota).c_str(), fmt(kv_max_).c_str(), fmt(reserve_).c_str(), o_.policy == ShardCache::Policy::Scan ? "scan" : "lru", o_.prefetch ? "on" : "off", o_.threads);
     if (o_.api_port >= 0) {   // EVERY node shows the dashboard and answers the API: a gateway that forwards to the swarm's current leader (so it is the same everywhere and survives a failover)
@@ -591,6 +593,26 @@ class Worker {
           for (auto& n : st.get("nodes").a) if (n.get("state").s == "alive") { const std::string a = n.get("address").s; if (pub(a) && std::find(v.begin(), v.end(), a) == v.end()) v.push_back(a); }
           if (!v.empty()) seeds::save_peers(v);
         } catch (std::exception&) {}
+      }
+    }).detach();
+  }
+  // THE CORPUS FEED (docs/ZERO-CONFIG.md): on the seed, scripts/corpus_feed.py runs in the background for as long as the node does - Wikipedia, FineWeb-Edu and Cosmopedia piece by piece, in the proportions of seedup.hpp, into the swarm
+  // (`synczero data add`, with the owner's key), waiting when there is no room and going on where it stopped (<dir>/feed.json). It is started again, with a growing pause, if it ends.
+  void supervise_corpus_feed() {
+    if (!o_.feed || getenv("SYNCZERO_NO_FEED")) return;
+    std::thread([this] {
+      const std::string okey = o_.dir + "/owner.key", logf = o_.dir + "/feed.log"; double next_try = 0, backoff = 30;
+      os::set_env("SYNCZERO_OWNER_KEY", okey.c_str());   // (the feeder runs `synczero data add`, which signs with the owner's key)
+      for (;;) {
+        for (int i = 0; i < 10; i++) { { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) return; } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+        if (!fs::exists(okey) || now_s() < next_try) continue; std::string why; if (!swarm_ready_for_door(why)) continue;
+        std::string http; { std::lock_guard<std::mutex> lk(lmu_); http = leader_http_; } if (http.empty()) continue;
+        const std::string script = seedup::find_script("corpus_feed.py"), exe = os::exe_path(); std::string py = o_.feed_python; if (py.empty()) { std::ifstream f(seeds::dir() + "/python"); std::getline(f, py); }
+        if (script.empty() || py.empty() || exe.empty()) { fprintf(stderr, "[worker %s] the corpus feed cannot start: %s\n", net::disp(o_.name).c_str(), script.empty() ? "scripts/corpus_feed.py is not next to the program" : "no python with pyarrow (synczero seed sets it up)"); fflush(stderr); next_try = now_s() + 3600; continue; }
+        const long pid = os::spawn(py, {py, script, "--sources", seedup::feed_sources(), "--ratio", seedup::feed_ratio(), "--piece", o_.feed_piece, "--state", o_.dir + "/feed.json", "--work", o_.dir + "/feedwork", "--synczero", exe, "--master", http, "--chunk", "4M"}, {logf, true});
+        if (pid <= 0) { next_try = now_s() + 600; continue; } fprintf(stderr, "[worker %s] feeding the corpus: Wikipedia, FineWeb-Edu and Cosmopedia, piece by piece (log: %s)\n", net::disp(o_.name).c_str(), logf.c_str()); fflush(stderr);
+        const double t0 = now_s(); int rc = -1; for (;;) { if (os::reap(pid, &rc)) break; { std::lock_guard<std::mutex> lk(trmu_); if (shutting_down_) { os::stop(pid); return; } } std::this_thread::sleep_for(std::chrono::milliseconds(500)); }
+        backoff = (now_s() - t0 > 600) ? 30 : std::min(1800.0, backoff * 2); next_try = now_s() + backoff; fprintf(stderr, "[worker %s] the corpus feed ended (exit %d); again in %.0f s\n", net::disp(o_.name).c_str(), rc, backoff); fflush(stderr);
       }
     }).detach();
   }

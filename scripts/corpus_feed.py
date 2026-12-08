@@ -32,6 +32,10 @@ SOURCES = {
     "wikipedia": {"dataset": "wikimedia/wikipedia", "pattern": r"^20231101\.en/train-.*\.parquet$", "title": "title"},
     "fineweb-edu": {"dataset": "HuggingFaceFW/fineweb-edu", "pattern": r"^data/CC-MAIN-.*\.parquet$", "title": None},
     "fineweb-edu-sample": {"dataset": "HuggingFaceFW/fineweb-edu", "pattern": r"^sample/10BT/.*\.parquet$", "title": None},
+    # Cosmopedia (Apache-2.0): synthetic stories, textbooks and maths, written by a model for training - the variety the web text lacks
+    "cosmopedia-stories": {"dataset": "HuggingFaceTB/cosmopedia", "pattern": r"^data/stories/.*\.parquet$", "title": None},
+    "cosmopedia-textbooks": {"dataset": "HuggingFaceTB/cosmopedia", "pattern": r"^data/(khanacademy|openstax|stanford|wikihow)/.*\.parquet$", "title": None},
+    "cosmopedia-math": {"dataset": "HuggingFaceTB/cosmopedia", "pattern": r"^data/auto_math_text/.*\.parquet$", "title": None},
 }
 NO_ROOM = ("no live node has room", "quota exceeded", "no room")
 

@@ -22,6 +22,7 @@
 #include "aggregator.hpp"
 #include "expert_profile.hpp"
 #include "seeds.hpp"
+#include "seedup.hpp"
 #include "intent.hpp"
 #include "numerics.hpp"
 #include "signals.hpp"
@@ -1224,6 +1225,75 @@ static int cmd_seeds() {
   printf("Where this computer looks for the swarm, in this order (after the local network):\n"); int n = 0; for (auto& s : seeds::candidates()) printf("  %d. %s\n", ++n, s.c_str());
   printf("Add one: synczero seeds add HOST | HOST:PORT | synczero://HOST:PORT/KEY   (file: %s)\n", seeds::user_file().c_str()); return 0;
 }
+// ---- synczero seed: the first node of a swarm sets itself up (docs/ZERO-CONFIG.md, "The seed") --------------------------------------------------------------------------------------------------
+// A python with pyarrow (what scripts/hf_fetch.py and corpus_feed.py need to read the parquet files of Hugging Face): the one on the path if it has it, else a virtual environment of our own (~/.synczero/venv) with pyarrow in it.
+static std::string seed_python(const std::string& log) {
+  namespace fs = std::filesystem; const std::string marker = seeds::dir() + "/python"; std::error_code ec;
+  auto works = [&](const std::string& py) { return !py.empty() && seedup::run_logged(py, {"-c", "import pyarrow, sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)"}, log) == 0; };
+  { std::ifstream f(marker); std::string py; if (f && std::getline(f, py) && works(py)) return py; }
+  auto remember = [&](const std::string& py) { fs::create_directories(seeds::dir(), ec); std::ofstream(marker) << py << "\n"; return py; };
+  std::vector<std::string> pys; for (const char* n : {"python3", "python"}) { const std::string p = seedup::path_find(n); if (!p.empty()) pys.push_back(p); }
+  for (auto& p : pys) if (works(p)) return remember(p);
+  const std::string venv = seeds::dir() + "/venv";
+#ifdef _WIN32
+  const std::string vpy = venv + "/Scripts/python.exe";
+#else
+  const std::string vpy = venv + "/bin/python";
+#endif
+  for (auto& p : pys) {
+    printf("  python has no pyarrow: making a virtual environment in %s and installing it (needs the internet, a minute or two)\n", venv.c_str()); fflush(stdout);
+    fs::remove_all(venv, ec); if (seedup::run_logged(p, {"-m", "venv", venv}, log) == 0 && seedup::run_logged(vpy, {"-m", "pip", "install", "--quiet", "pyarrow"}, log) == 0 && works(vpy)) return remember(vpy);
+    if (seedup::run_logged(p, {"-m", "pip", "install", "--user", "--quiet", "pyarrow"}, log) == 0 && works(p)) return remember(p);
+    if (seedup::run_logged(p, {"-m", "pip", "install", "--user", "--quiet", "--break-system-packages", "pyarrow"}, log) == 0 && works(p)) return remember(p);
+  }
+  return "";
+}
+static std::vector<std::string> seed_launch() {
+  namespace fs = std::filesystem; const bool tty = os::is_tty(0); const std::string home = auth::home_dir(), dir = opt("--dir", home + "/.synczero/seed"), work = home + "/.synczero/seedwork", log = home + "/.synczero/seed-setup.log"; std::error_code ec;
+  fs::create_directories(home + "/.synczero", ec);
+  printf("\nsynczero seed - the first node of a swarm\n\nThis computer becomes the SEED: it creates the swarm, holds the whole model, trains it, and is the address the others join.\n"
+         "It will use at most half of its CPU threads, half of its memory and half of its free disk. It learns a tokenizer from text it fetches from Hugging Face (Wikipedia, FineWeb-Edu, Cosmopedia: licenses CC BY-SA / GFDL, ODC-By, Apache-2.0)\n"
+         "and keeps feeding the swarm with more of it as there is room. The owner's key (who may train and administer the swarm) is written to %s/owner.key: keep a copy. Nothing is started at login.\n\n", dir.c_str()); fflush(stdout);
+  if (!has_flag("--yes") && !getenv("SYNCZERO_YES")) {
+    if (!tty) { fprintf(stderr, "Not started: there is no terminal to ask in. Add --yes (or set SYNCZERO_YES=1) to say that this is fine.\n"); return {}; }
+    printf("Press Enter to set it up (or Ctrl-C to cancel): "); fflush(stdout); std::string l; if (!std::getline(std::cin, l)) return {};
+  }
+  if (fs::exists(dir + "/owner.key") && fs::exists(seeds::dir() + "/node.conf")) { std::vector<std::string> saved; std::string when; if (read_conf(saved, when)) { printf("This computer is a seed already (%s): starting it.\n", dir.c_str()); return saved; } }
+  { printf("Looking for a swarm on this network first (a few seconds): there is only one swarm, and a seed never starts a second ...\n"); fflush(stdout); const auto seen = beacon::discover(3.5, false);
+    std::string mine; { std::ifstream f(dir + "/swarm.id"); f >> mine; }
+    for (auto& i : seen) if (mine.empty() || i.swarm_id != mine) { fprintf(stderr, "A swarm already announces itself on this network (%.8s, its leader is at %s:%d). There is only ONE swarm: this computer joins it (plain `synczero`, or `synczero join %s:%d`) instead of creating another.\n"
+                                                                                  "If that swarm is yours and this computer is meant to be its seed, start the saved settings with a plain `synczero`.\n", i.swarm_id.c_str(), i.ctl_host.c_str(), i.ctl_port, i.ctl_host.c_str(), i.ctl_port); return {}; } }
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency()); const size_t ram = mem_total_bytes(); const auto spc = fs::space(home + "/.synczero", ec); const size_t freeb = ec ? 0 : (size_t)spc.available;
+  seedup::Budget b = seedup::budget_for(hw, ram, freeb); if (opt("--threads", "") != "") b.threads = std::max(1, atoi(opt("--threads", "").c_str())); if (opt("--ram", "") != "" && parse_size(opt("--ram", "")) > 0) b.ram = parse_size(opt("--ram", "")); if (opt("--disk", "") != "" && parse_size(opt("--disk", "")) > 0) b.disk = parse_size(opt("--disk", ""));
+  seedup::Shape sh = seedup::shape_for(b.ram); size_t tokbytes = sh.tokenizer_bytes; int vocab = sh.vocab; if (const char* e = getenv("SYNCZERO_SEED_TOKBYTES")) tokbytes = (size_t)atoll(e); if (const char* e = getenv("SYNCZERO_SEED_VOCAB")) vocab = atoi(e);   // (the last two: tests)
+  printf("This computer: %u CPU threads, %s of memory, %s free disk. The seed may use %d threads, %s of memory, %s of disk -> a %s model (d %d, %d layers, vocabulary %d); it grows by itself later.\n\n", hw, hs((double)ram).c_str(), hs((double)freeb).c_str(), b.threads, hs((double)b.ram).c_str(), hs((double)b.disk).c_str(), sh.tier, sh.d, sh.layers, vocab); fflush(stdout);
+  const std::string tokfile = dir + "/general.bpe"; fs::create_directories(dir, ec);
+  if (!fs::exists(tokfile)) {
+    printf("1/3 Python with pyarrow (to read the datasets) ...\n"); fflush(stdout); const std::string py = seed_python(log);
+    if (py.empty()) { fprintf(stderr, "Could not find or install python 3.6+ with pyarrow (see %s). Install python3 and run: python3 -m venv ~/venv && ~/venv/bin/pip install pyarrow   then start `synczero seed` again.\n", log.c_str()); return {}; }
+    printf("    using %s\n2/3 Text for the tokenizer (%s in all) ...\n", py.c_str(), hs((double)tokbytes).c_str()); fflush(stdout);
+    fs::remove_all(work, ec); fs::create_directories(work, ec); const std::string hf = seedup::find_script("hf_fetch.py"), mix = seedup::find_script("mix_text.py");
+    if (hf.empty() || mix.empty()) { fprintf(stderr, "scripts/hf_fetch.py and scripts/mix_text.py are not next to the program (a release has them in scripts/).\n"); return {}; }
+    std::vector<std::string> mixargs = {mix, "--out", work + "/mix.txt"}; int got = 0;
+    for (auto& src : seedup::sources()) {
+      const size_t nb = std::max<size_t>(1 << 20, tokbytes * (size_t)src.share / 100); const std::string out = work + "/" + src.name;
+      printf("    %s: %s ...", src.name, hs((double)nb).c_str()); fflush(stdout);
+      if (seedup::run_logged(py, {hf, src.tok_dataset, "--file", src.tok_file, "--max-bytes", std::to_string(nb), "--out", out}, log) == 0) { printf(" ok\n"); mixargs.push_back(out + ":" + std::to_string(nb)); got++; } else printf(" failed (see %s)\n", log.c_str()); fflush(stdout);
+    }
+    if (got < 2) { fprintf(stderr, "Fetched text from fewer than two sources: the tokenizer would be poor and cannot be changed later. Check the internet connection and %s, then start `synczero seed` again.\n", log.c_str()); return {}; }
+    if (seedup::run_logged(py, mixargs, log) != 0) { fprintf(stderr, "mixing the text failed (see %s)\n", log.c_str()); return {}; }
+    printf("3/3 Learning the tokenizer (%d symbols) ...\n", vocab); fflush(stdout);
+    if (seedup::run_logged(os::exe_path(), {"tokenizer", "train", work + "/mix.txt", "--vocab", std::to_string(vocab), "--out", tokfile + ".tmp"}, log) != 0) { fprintf(stderr, "learning the tokenizer failed (see %s)\n", log.c_str()); return {}; }
+    fs::rename(tokfile + ".tmp", tokfile, ec); fs::remove_all(work, ec);
+  } else printf("The tokenizer is there already (%s).\n", tokfile.c_str());
+  std::vector<std::string> a = {"node", "--new", "--always-on", "--force-quota", "--dir", dir, "--threads", std::to_string(b.threads), "--ram", std::to_string(b.ram), "--disk", std::to_string(b.disk),
+    "--arch", "llama", "--d", std::to_string(sh.d), "--layers", std::to_string(sh.layers), "--heads", std::to_string(sh.heads), "--kv-heads", std::to_string(sh.kv_heads), "--ctx", std::to_string(sh.ctx), "--tokenizer", tokfile, "--replication", "2",
+    "--port", opt("--port", "7100"), "--control-port", opt("--control-port", "7000"), "--http-port", opt("--http-port", "7080"), "--feed", "--feed-piece", sh.piece};
+  std::string adv = opt("--advertise", ""); if (adv.empty()) adv = seedup::known_public_address(); if (!adv.empty()) { a.push_back("--advertise"); a.push_back(adv); printf("It tells the others its address: %s\n", adv.c_str()); }
+  { const std::string py = [&] { std::ifstream f(seeds::dir() + "/python"); std::string x; std::getline(f, x); return x; }(); if (!py.empty()) { a.push_back("--feed-python"); a.push_back(py); } }
+  printf("\nThis is what will be started (and what a plain `synczero` starts next time):\n\n    %s\n\n", line_of(a).c_str()); if (!write_conf(a)) printf("(could not save the settings in %s)\n", conf_path().c_str());
+  return a;
+}
 int main(int argc, char** argv) {
   update::remember_args(argc, argv);   // (a node that updates itself starts the same command again)
   fm::set_default_fp_state();   // round to nearest, no flush-to-zero: what the arithmetic of the swarm assumes (src/fmath.hpp)
@@ -1232,6 +1302,7 @@ int main(int argc, char** argv) {
     std::string t; for (size_t i = 1; i < A.size(); i++) { if (A[i].rfind("--", 0) == 0) { if (A[i] == "--threads" || A[i] == "--ram" || A[i] == "--disk" || A[i] == "--dir") i++; } else if (t.empty()) t = A[i]; }
     const bool helper_mode = A[0] == "helper"; A = quick_join(t, helper_mode); if (A.empty()) return 1;
   }
+  if (!A.empty() && A[0] == "seed") { A = seed_launch(); if (A.empty()) return 1; }   // the first node of a swarm: shape, tokenizer, text - all chosen and fetched by itself
   if (A.empty() || A[0] == "setup" || A[0].rfind("--", 0) == 0) {   // no command (flags such as --yes, --threads may be there): this is a node - start the one set up before, or find the swarm
     const bool again = !A.empty() && A[0] == "setup"; std::vector<std::string> saved; std::string when;
     if (!again && read_conf(saved, when)) { printf("Starting your node with the settings you chose%s%s (change them: synczero setup):\n    %s\n\n", when.empty() ? "" : " on ", when.c_str(), line_of(saved).c_str()); A = saved; }
@@ -1382,7 +1453,7 @@ int main(int argc, char** argv) {
           mh = leader; cpos = mh.rfind(':'); fprintf(stderr, "joining the swarm (%.8s): its leader is at %s%s\n", swarm.c_str(), leader.c_str(), has_flag("--direct") ? "" : (", and this node takes part through " + jaddr + " (a relay: it needs no open port)").c_str());
           if (!has_flag("--direct")) { wo.relay = jaddr; wo.relay_key = seedkey; wo.eligible = false; }
         } }
-      wo.helper_port = (int)optd("--helper-port", 7300); wo.int8_gate_every_h = optd("--int8-gate-every", 24); wo.expert_profile_every_h = optd("--expert-profile-every", 24); wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
+      wo.helper_port = (int)optd("--helper-port", 7300); wo.feed = has_flag("--feed"); wo.feed_python = opt("--feed-python", ""); wo.feed_piece = opt("--feed-piece", "64M"); wo.int8_gate_every_h = optd("--int8-gate-every", 24); wo.expert_profile_every_h = optd("--expert-profile-every", 24); wo.backup_dir = opt("--backup-dir", ""); wo.backup_every_h = optd("--backup-every", 24); wo.backup_keep = (int)optd("--backup-keep", 3); wo.backup_corpus = has_flag("--backup-corpus");
       wo.always_on = has_flag("--always-on"); wo.autoupdate = !has_flag("--no-autoupdate"); wo.location = opt("--location", "");
       // THERE IS ONE KIND OF NODE, AND ONE SWARM. A node stores shards, computes, may take the master role, serves the dashboard and the API. The swarm has one model and
       // every node is in it: a machine is either a node or does not use the swarm. `--new` (with the model's flags, as for cluster-init) CREATES the swarm - once, when there

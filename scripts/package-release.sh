@@ -38,7 +38,8 @@ else
   "$OUT/synczero" train "$B/m_one" --data "$B/check.txt" --steps 25 --batch 4 --lr 3e-3 --log-every 100000 > /dev/null 2>&1; echo "this build trains weights $("$OUT/synczero" sum "$B/m_one" | cut -d' ' -f1) in the reference run (the x86-64 builds of the same version print the same)"
 fi
 cp "$HERE/README.md" "$HERE/LICENSE" "$OUT/"; mkdir -p "$OUT/docs" "$OUT/models"; cp "$HERE/docs/DESIGN.md" "$OUT/docs/"; cp -r "$HERE/models/demo" "$OUT/models/demo"
-mkdir -p "$OUT/web"; cp "$HERE/web/helper.html" "$HERE/web/helper.wasm" "$OUT/web/"   # (the browser helper page, served by `islands serve --web-port`)
+mkdir -p "$OUT/web"; cp "$HERE/web/helper.html" "$HERE/web/helper.wasm" "$OUT/web/"
+mkdir -p "$OUT/scripts"; cp "$HERE/scripts/hf_fetch.py" "$HERE/scripts/corpus_feed.py" "$HERE/scripts/mix_text.py" "$OUT/scripts/"   # (`synczero seed` fetches text for the tokenizer and feeds the corpus with these)   # (the browser helper page, served by `islands serve --web-port`)
 cat > "$OUT/START-HERE.txt" <<TXT
 synczero $VERSION ($PLATFORM)
 
