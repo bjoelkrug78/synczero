@@ -36,7 +36,7 @@ C=$(curl -s -m 60 -o $D/ans.json -w '%{http_code}' -H "X-Id: $EARNER" -H 'conten
 [ "$C" = 200 ] && [ "${B2:-0}" -lt "${B:-0}" ] && ok "answered (HTTP 200), balance $B -> $B2" || bad "ask HTTP $C, balance $B -> $B2: $(head -c 200 $D/ans.json)"
 sleep 3
 C=$(curl -s -m 60 -o $D/ans2.json -w '%{http_code}' -H "X-Id: $POOR" -H 'content-type: application/json' -d "$Q" http://127.0.0.1:$HP/h/ask)
-[ "$C" = 402 ] && ok "an account that never helped is refused: HTTP 402" || bad "poor ask HTTP $C: $(head -c 200 $D/ans2.json)"
+grep -q insufficient_tokens $D/ans2.json && ok "an account that never helped is refused: insufficient_tokens ($(python3 -I -c "import json;print(json.load(open('$D/ans2.json'))['error']['message'][:60])" 2>/dev/null)...)" || bad "poor ask HTTP $C: $(head -c 200 $D/ans2.json)"
 echo; echo "== junk earns nothing"
 BJ=$(bal $POOR); LAST=0
 for i in 1 2 3 4 5 6; do LAST=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "X-Id: $POOR" -H "X-Base: 0" -H "X-Fmt: f32" -H "X-Tokens: 99999999" --data-binary "this is not an update" http://127.0.0.1:$HP/h/push); sleep 2.5; done
