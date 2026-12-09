@@ -113,6 +113,7 @@ class DistTrainer {
           const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
           double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
           report(step, loss, gn, lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs, step < last && !g_stop.load(), (long)o_.batch * T);
+          if (!o_.outer) int8_hold_point();
           pace(step_s); if (o_.dp == 0 && !o_.outer) dp_note(dp_used_, (double)o_.batch * T / std::max(1e-6, step_s));
           if (!o_.outer && (step % o_.log_every == 0 || step == (int)base + 1 || step == last)) {
             printf("step %5d  loss %.3f  gnorm %.2f  lr %.5f  %.0f tok/s\n", step, loss, gn, (double)lr_at(step, lr_steps(), o_.lr), (double)(step - base) * o_.batch * T / secs); fflush(stdout);
@@ -417,6 +418,14 @@ class DistTrainer {
   double pace_checked_ = 0, reserve_ = 0.25, paced_s_ = 0; bool busy_ = false;
   std::vector<std::string> route_;   // the nodes of the route of the last training step (token accounts: each earns an equal part of the step's tokens)
   std::map<std::string, double> used_;   // the bytes of each corpus chunk this run has sampled since the last report: the leader retires chunks the training has used up (the rolling corpus)
+  // Every 5 s at a step boundary: should the trainer hold still while the nodes make their int8 copies of this version (the int8 snapshot, docs/DESIGN.md "int8 serving")? The leader answers.
+  void int8_hold_point() {
+    const double t = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); if (t - hold_asked_ < 5) return; hold_asked_ = t;
+    auto asks = [&] { try { return auth::admin_call(o_.master, "/admin/int8hold", "{}").find("\"hold\":true") != std::string::npos; } catch (...) { return false; } };
+    bool first = true; while (asks() && !g_stop.load()) { if (first) { fprintf(stderr, "the int8 snapshot: holding still until every node has its int8 copy of this version\n"); first = false; } try { auth::admin_call(o_.master, "/admin/train", "{\"keepalive\":true}"); } catch (...) {} std::this_thread::sleep_for(std::chrono::seconds(2)); }
+    if (!first) fprintf(stderr, "the int8 snapshot is done: training goes on\n");
+    hold_asked_ = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  double hold_asked_ = 0;
   void report(int step, double loss, float gnorm, float lr, double tok_s, bool active, long tokens_per_step = 0) {   // progress for `ctl status` and the dashboard (best effort)
     char b[400]; snprintf(b, sizeof b, "{\"active\":%s,\"trainer\":\"%s\",\"step\":%d,\"steps\":%d,\"loss\":%.6g,\"gnorm\":%.6g,\"lr\":%.6g,\"tok_s\":%.1f,\"tps\":%ld}", active ? "true" : "false", o_.trainer.c_str(), step, o_.steps, loss, (double)gnorm, (double)lr, tok_s, tokens_per_step);
     std::string body = b; if (!used_.empty()) { body.pop_back(); body += ",\"used\":{"; bool first = true; for (auto& [n, v] : used_) { char u[64]; snprintf(u, sizeof u, "%s\"%s\":%.0f", first ? "" : ",", n.c_str(), v); body += u; first = false; } body += "}}"; used_.clear(); }

@@ -882,12 +882,15 @@ class Worker {
     std::vector<long> vs; { std::lock_guard<std::mutex> lk(q8mu_); auto it = q8_have_.find(s); if (it != q8_have_.end()) { vs.assign(it->second.begin(), it->second.end()); q8_have_.erase(it); } }
     std::error_code ec; for (long v : vs) fs::remove(q8path(s, v), ec);
   }
+  std::map<std::string, std::pair<long, double>> q8_seen_;   // per shard: the version last seen and since when (an int8 copy is made only of a shard that has kept its version for 4 s: the trainer holds still for the int8 snapshot)
   void q8_tick() {   // from the once-a-second loop: quantize what has no int8 copy yet (one thread at a time)
     if (!q8_enabled() || q8_busy_.exchange(true)) return;
     std::thread([this] {
       try { q8_scan(); std::set<std::string> sh; { std::lock_guard<std::mutex> lk(mu_); sh = present_shards(); }
         for (auto& s : sh) { long v; { std::lock_guard<std::mutex> lk(mu_); v = disk_version(s); } if (v < 0) continue;
-          { std::lock_guard<std::mutex> lk(q8mu_); if (q8_have_[s].count(v)) continue; } q8_make(s, v); } } catch (std::exception&) {}
+          { std::lock_guard<std::mutex> lk(q8mu_); if (q8_have_[s].count(v)) continue; }
+          { const double t = (double)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); std::lock_guard<std::mutex> lk(q8mu_); auto& sn = q8_seen_[s]; if (sn.first != v) { sn = {v, t}; continue; } if (t - sn.second < 4) continue; }
+          q8_make(s, v); } } catch (std::exception&) {}
       q8_busy_ = false;
     }).detach();
   }

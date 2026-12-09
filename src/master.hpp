@@ -335,7 +335,7 @@ class Master {
       for (auto& [id, pk] : bound_pk_) f << "bind " << id << ' ' << pk << "\n";   // which key speaks for which node
       if (!numerics_.empty()) f << "numerics " << numerics_ << "\n";
       for (auto& [id, pk] : trainers_) f << "trainer " << id << ' ' << pk << "\n";   // which nodes may train (the owner allowed them)
-      f << "budget2 " << policy_.line() << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "owner_free " << (owner_free_ ? 1 : 0) << "\n"; f << "lan_free " << (lan_free_ ? 1 : 0) << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; f << "corpus_cap " << corpus_cap_cfg_ << ' ' << retire_epochs_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
+      f << "budget2 " << policy_.line() << "\n"; f << "int8every " << (long)int8_every_s_ << "\n"; f << "int8gate " << (gate_on_ ? "on" : "off") << "\n"; f << "owner_free " << (owner_free_ ? 1 : 0) << "\n"; f << "lan_free " << (lan_free_ ? 1 : 0) << "\n"; f << "serve_experts " << serve_experts_m_ << "\n"; f << "corpus_cap " << corpus_cap_cfg_ << ' ' << retire_epochs_ << "\n"; for (auto& [pn, pi] : part_info_) f << "partver " << pn << ' ' << pi.at << ' ' << pi.updates << ' ' << pi.tokens << "\n"; for (long v : gate_ok_) f << "gateok " << v << "\n"; f << "gateres " << gate_res_.version << ' ' << (gate_res_.ok ? 1 : 0) << ' ' << gate_res_.f32 << ' ' << gate_res_.q8 << ' ' << gate_res_.gap << ' ' << gate_res_.at << "\n"; f << "vstamp " << f_ver_ << ' ' << f_at_ << ' ' << q_ver_ << ' ' << q_at_ << "\n"; for (auto& kv : vt_f_) f << "vt f " << kv.first << ' ' << kv.second << "\n"; for (auto& kv : vt_q_) f << "vt q " << kv.first << ' ' << kv.second << "\n"; f << "train_intent " << (intent_on_ ? "on" : "off") << (intent_args_.empty() ? "" : " " + intent_args_) << "\n";
       { std::lock_guard<std::mutex> lt(totmu_); f << "totals " << (long long)totals_.trained << ' ' << totals_.last_step << ' ' << (long long)totals_.served_prompt << ' ' << (long long)totals_.served_new << ' ' << totals_.requests << "\n"; }
       f << "next_data " << next_data_ << "\n"; for (auto& d : data_) f << "data " << d.name << ' ' << d.size << ' ' << d.hash << "\n";
       for (auto& [pn, pd] : parity_) f << "parity " << pn << ' ' << pd.size << ' ' << pd.hash << "\n";
@@ -374,7 +374,7 @@ class Master {
       else if (k == "corpus_cap") { f >> corpus_cap_cfg_ >> retire_epochs_; }
       else if (k == "partver") { std::string pn; PartInfo pi; f >> pn >> pi.at >> pi.updates >> pi.tokens; if (!pn.empty()) part_info_[pn] = pi; }
       else if (k == "lan_free") { int v = 0; f >> v; lan_free_ = v != 0; } else if (k == "owner_free") { int v = 0; f >> v; owner_free_ = v != 0; }
-      else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
+      else if (k == "int8every") { long v = 21600; f >> v; if (v >= 60) int8_every_s_ = (double)v; } else if (k == "int8gate") { std::string w; f >> w; gate_on_ = w == "on"; }
       else if (k == "gateok") { long v = -1; f >> v; if (v >= 0) gate_ok_.insert(v); }
       else if (k == "gateres") { int ok = 0; f >> gate_res_.version >> ok >> gate_res_.f32 >> gate_res_.q8 >> gate_res_.gap >> gate_res_.at; gate_res_.ok = ok != 0; }
       else if (k == "vstamp") { f >> f_ver_ >> f_at_ >> q_ver_ >> q_at_; if (f_ver_ >= 0) vt_f_[f_ver_] = f_at_; if (q_ver_ >= 0) vt_q_[q_ver_] = q_at_; }
@@ -745,6 +745,7 @@ class Master {
   // has an int8 copy of a version on some live node. With int8 on, the newest complete int8 epoch is served as long as it is not older than what could be served in float - or, while training, for q8_grace_s
   // seconds after a newer float version appeared (the nodes quantize a new version within seconds; serving does not flap between the two precisions for that). Not training: only the live version itself.
   static constexpr double q8_grace_s = 60;
+  double int8_every_s_ = 21600, int8_snap_at_ = 0, int8_hold_since_ = 0; long int8_served_ = -1;   // the int8 snapshot: how old it may get (owner: ctl int8 every HOURS), when the served one was made, since when training is asked to hold still for the next one
   static long long unix_s() { return (long long)std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
   void note_versions_locked() {   // a version that is new to this master gets the time (the leader's clock) it was first seen
     const long long fv = best_f_ >= 0 ? best_f_ : (long long)model_version_locked(); if (fv != f_ver_) { f_ver_ = fv; f_at_ = unix_s(); vt_f_[fv] = f_at_; if (vt_f_.size() > 64) vt_f_.erase(vt_f_.begin()); dirty_ = true; }
@@ -761,14 +762,16 @@ class Master {
     }
     if (int8_) {
       std::set<long> cq; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [s, vs] : n.sets) for (long e : vs) if (q8::is_epoch(e)) cq.insert(e);
-      for (auto it = cq.rbegin(); it != cq.rend(); ++it) { if (gate_on_ && !gate_ok_.count(q8::epoch_version(*it))) continue; if (epoch_complete_locked(*it)) { best_q = *it; break; } }
+      for (auto it = cq.rbegin(); it != cq.rend(); ++it) { if (gate_on_ && gate_res_.version >= 0 && !gate_res_.ok) continue; if (epoch_complete_locked(*it)) { best_q = *it; break; } }
     }
     best_f_ = best_f; best_q_ = best_q; note_versions_locked();
     long best = best_f;
     if (best_q >= 0) {
-      const long live_v = model_version_locked(), ref = training_ ? (best_f >= 0 ? best_f : live_v) : live_v, vq = q8::epoch_version(best_q);
-      if (vq >= ref) { best = best_q; q8_behind_since_ = 0; }
-      else if (training_) { if (q8_behind_since_ == 0) q8_behind_since_ = now(); if (now() - q8_behind_since_ < q8_grace_s) best = best_q; }
+      const long live_v = model_version_locked(), vq = q8::epoch_version(best_q);
+      if (training_) {   // the int8 copy is a SNAPSHOT of the float32 model, at most int8_every_s_ old: it is always the one that answers while the float32 model trains on
+        best = best_q; q8_behind_since_ = 0;
+        if (best_q != int8_served_) { int8_served_ = best_q; int8_snap_at_ = now(); if (vq < 100) int8_snap_at_ -= int8_every_s_ - std::min(int8_every_s_, 300.0); int8_hold_since_ = 0; log("the int8 snapshot is version %ld (the float32 model trains on; the next snapshot in %.1f h)", vq, int8_every_s_ / 3600.0); } }
+      else if (vq >= live_v) { best = best_q; q8_behind_since_ = 0; }
     } else q8_behind_since_ = 0;
     if (best != epoch_) {
       if (training_ || int8_) {
@@ -853,6 +856,15 @@ class Master {
   std::string nodes_ledger() { return ledger_all().dump(); }
   std::string expertmap() { std::lock_guard<std::mutex> lk(mu_); if (expertmap_.empty()) { std::ifstream f(dir_ + "/expertmap.json"); expertmap_.assign(std::istreambuf_iterator<char>(f), {}); if (!expertmap_.empty()) { try { Json j = Json::parse(expertmap_); load_tok_table_locked(j); expert_summary_ = Json::object().set("at", j.get("at").num()).set("version", j.get("version").num()).set("balance", j.get("balance").num()).set("experts", j.get("experts")).set("chunks", (double)j.get("chunks").o.size()); } catch (std::exception&) { expertmap_.clear(); } } } return expertmap_.empty() ? "{}" : expertmap_; }
   bool int8_enabled() { std::lock_guard<std::mutex> lk(mu_); return int8_; }
+  // The trainer asks, now and then: should it hold still for a moment? Yes when the int8 snapshot is older than int8_every_s_ (or there is none): the shards then keep one version, every node
+  // makes its int8 copy of it (a node quantizes a shard that has not changed for a few seconds), the leader starts serving it, and the trainer goes on. At most 15 minutes; then it tries again in 30.
+  void set_int8_every(double hours) { std::lock_guard<std::mutex> lk(mu_); const double v = std::max(0.005, std::min(hours, 24.0 * 30)) * 3600; if (v != int8_every_s_) { int8_every_s_ = v; dirty_ = true; log("int8 snapshots every %.2f h from now on", v / 3600.0); } }
+  double int8_every_h() { std::lock_guard<std::mutex> lk(mu_); return int8_every_s_ / 3600.0; }
+  bool int8_hold() {
+    std::lock_guard<std::mutex> lk(mu_); if (!int8_ || !training_.load() || (gate_on_ && gate_res_.version >= 0 && !gate_res_.ok)) { int8_hold_since_ = 0; return false; } const double t = now();
+    if (int8_hold_since_ > 0) { if (t - int8_hold_since_ > 900) { int8_hold_since_ = 0; int8_snap_at_ = t - int8_every_s_ + 7200; log("the int8 snapshot was not ready after 15 minutes: training goes on, the next try in 2 hours (do the nodes have room and write budget for the int8 copies?)"); return false; } return true; }
+    if (int8_snap_at_ == 0 || t - int8_snap_at_ >= int8_every_s_) { int8_hold_since_ = t; log("int8 snapshot: the trainer holds still until every node has its int8 copy of this version"); return true; }
+    return false; }
   bool set_int8(bool on) { std::lock_guard<std::mutex> lk(mu_); if (int8_ == on) return true; int8_ = on; dirty_ = true; update_epoch_locked(); log("int8 serving %s", on ? "on: the model is served from its int8 copies once every shard has one" : "off: the model is served in float32"); return true; }
   // How the experts are loaded: the token slots every expert took (training and serving, since the nodes started), summed over the nodes; share = its part of the block's slots; balance = the busiest expert's share times
   // the number of experts (1.0: perfectly even; the number of experts: one expert does everything).
@@ -1529,7 +1541,7 @@ class Master {
       Json seeds = Json::array(); { const auto names = shard_names(cfg); for (auto& [nm, n] : nodes) if (n.always_on) { size_t held = 0; for (auto& sn : names) if (n.shards.count(sn)) held++; seeds.push(Json::object().set("node", nm).set("label", net::disp(nm)).set("alive", alive(n)).set("shards", held).set("of", names.size())); } }
       life.set("state", awake ? "awake" : "waking").set("training", tstate).set("train_intent", intent_on_).set("train_args", intent_args_).set("trainer_nodes", able).set("trainers_running", running).set("note", note).set("repairs_pending", repairs_pending_.load()).set("always_on", seeds); }
     Json out = Json::object();
-    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("audit", aud).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("replication_auto", rep_auto_).set("replication_now", rep_now_ > 0 ? rep_now_ : R).set("replication_auto_max", rep_auto_max_).set("nodes_alive", nalive).set("nodes_total", nodes.size())
+    out.set("life", life).set("data", dj).set("budget", bj).set("training", tr).set("requests", reqs).set("audit", aud).set("totals", tot).set("master", mj).set("network", net).set("config", cj).set("maintenance", maintenance_.load()).set("serving", serving).set("health", any_lost ? "red" : any_deg ? "yellow" : "green").set("replication", R).set("int8_every_h", int8_every_s_ / 3600.0).set("int8_snapshot_age_s", int8_snap_at_ > 0 ? now() - int8_snap_at_ : -1.0).set("replication_auto", rep_auto_).set("replication_now", rep_now_ > 0 ? rep_now_ : R).set("replication_auto_max", rep_auto_max_).set("nodes_alive", nalive).set("nodes_total", nodes.size())
         .set("model", model).set("capacity", cap).set("pipeline", pipe).set("perf", perf).set("nodes", nj).set("shards", sj);
     return out;
   }
@@ -1589,6 +1601,7 @@ class DistBackend : public Backend {
     if (method == "GET" && path == "/update") { out = m_.update_package(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"no release in this swarm\"}"; return true; }
     if (method == "GET" && path == "/tokenizer") { out = m_.tokenizer_file(); code = out.empty() ? 404 : 200; if (out.empty()) out = "{\"ok\":false,\"message\":\"this swarm has no tokenizer: its model is byte-level\"}"; return true; }
     if (method == "POST" && path == "/data/holders") { try { out = m_.data_holders(Json::parse(body)); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/int8hold") { out = m_.int8_hold() ? "{\"hold\":true}" : "{\"hold\":false}"; return true; }
     if (method == "POST" && path == "/admin/train") { try { m_.train_report(Json::parse(body)); out = "{}"; } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/maintenance") {
       try { bool on = Json::parse(body).get("on").b; std::string msg; bool ok = m_.set_maintenance(on, msg); if (!ok) code = 409; out = Json::object().set("ok", ok).set("message", msg).dump(); }
@@ -1606,7 +1619,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/corpus") { try { out = m_.corpus_set(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/partver") { try { out = m_.part_update(Json::parse(body)).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/expertmap") { int c2 = 200; Json r = m_.set_expertmap(body, c2); code = c2; out = r.dump(); return true; }
-    if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); if (!b.get("experts").is_null()) m_.set_serve_experts((int)b.get("experts").num()); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
+    if (method == "POST" && path == "/admin/serve") { try { const Json b = Json::parse(body); if (b.get("int8").t == Json::Bool) m_.set_int8(b.get("int8").b); if (!b.get("every_h").is_null()) m_.set_int8_every(b.get("every_h").num()); if (!b.get("experts").is_null()) m_.set_serve_experts((int)b.get("experts").num()); out = Json::object().set("ok", true).set("int8", m_.int8_enabled()).set("every_h", m_.int8_every_h()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/experts") { out = m_.experts_load().dump(); return true; }
     if (method == "POST" && path == "/admin/cool") { try { const Json b = Json::parse(body); if (b.get("on").t == Json::Bool) m_.set_cool(b.get("on").b); out = Json::object().set("ok", true).set("on", m_.cool_enabled()).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
     if (method == "POST" && path == "/admin/forgive") { try { const bool had = m_.forgive(Json::parse(body).get("node").s); if (!had) code = 404; out = Json::object().set("ok", had).dump(); } catch (std::exception& e) { code = 400; out = std::string("{\"error\":\"") + e.what() + "\"}"; } return true; }
