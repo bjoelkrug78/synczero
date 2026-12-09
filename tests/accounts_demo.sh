@@ -44,6 +44,7 @@ $T ctl $LEADER accounts 2>&1 | grep -q "web:$WID\|browser\|web" && ok "ctl accou
 
 echo; echo "== 3) the leader's own machine is free; lan-free on frees the private network"
 C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d "$(body 5)"); [ "$C" = 402 ] && ok "everybody pays, also the leader's own machine: HTTP 402 before it has earned" || bad "own machine HTTP $C"
+[ "$(curl -s -m 5 http://$LEADER/account | jget 'd.get("via_node")')" = True ] && ok "the dashboard of the owner's network shows the node account that pays for its questions" || bad "/account without header: $(curl -s -m 5 http://$LEADER/account | head -c 150)"
 $T ctl $LEADER budget owner-free on > /dev/null 2>&1; C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d "$(body 5)"); [ "$C" = 200 ] && ok "owner-free on: the owner's machine is not charged: HTTP 200" || bad "owner-free HTTP $C"
 C=$(curl -s -m 60 -o /dev/null -w '%{http_code}' http://127.0.0.1:$P1/v1/messages -d "$(body 5)"); [ "$C" = 402 ] && ok "through the node's own gateway the NODE pays, and it has earned nothing yet: HTTP 402" || bad "gateway HTTP $C"
 $T ctl $LEADER budget lan-free on > /dev/null 2>&1

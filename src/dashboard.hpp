@@ -139,10 +139,12 @@ if(window.__S)safe(function(){render(window.__S)});
 poll();
 var wid=(function(){try{var v=localStorage.getItem('synczero_id');if(!v||v.length<8||!/^[A-Za-z0-9_-]+$/.test(v)){v=Array.from(crypto.getRandomValues(new Uint8Array(16))).map(function(b){return ('0'+b.toString(16)).slice(-2)}).join('');localStorage.setItem('synczero_id',v)}return v}catch(e){return 'anon'+Math.random().toString(36).slice(2,14)}})();
 var helperUrl='http://'+location.hostname+':7300/helper?id='+wid;
-function acct(){fetch('/account',{headers:{'x-swarm-web':wid},cache:'no-store'}).then(function(r){return r.json()}).then(function(d){$('acct').innerHTML='Your token account: <b>'+Math.round(d.balance||0)+'</b> tokens (everybody starts at 0 and earns tokens by helping to train: <a href="'+helperUrl+'" target="_blank">open the helper page</a>; computers on the owner\'s own network ask for free).'}).catch(function(){})}
+var priv=/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.)/.test(location.hostname);
+function hdr(){return priv?{}:{'x-swarm-web':wid}}
+function acct(){fetch('/account',{headers:hdr(),cache:'no-store'}).then(function(r){return r.json()}).then(function(d){if(d.via_node){$('acct').innerHTML='Questions from the owner\'s network are paid by the seed node ('+(d.account||'')+'), which earns tokens by training: <b>'+Math.round(d.balance||0)+'</b> tokens now.';return}$('acct').innerHTML='Your token account: <b>'+Math.round(d.balance||0)+'</b> tokens (everybody starts at 0 and earns tokens by helping to train: <a href="'+helperUrl+'" target="_blank">open the helper page</a>; computers on the owner\'s own network ask for free).'}).catch(function(){})}
 acct();setInterval(acct,10000);
 $('go').onclick=function(){var t0=performance.now(),o=$('out');o.textContent='...';
-  fetch('/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-swarm-web':wid},body:JSON.stringify({max_tokens:+$('mt').value||100,temperature:+$('temp').value||0,messages:[{role:'user',content:$('prompt').value}]})})
+  fetch('/v1/messages',{method:'POST',headers:Object.assign({'content-type':'application/json'},hdr()),body:JSON.stringify({max_tokens:+$('mt').value||100,temperature:+$('temp').value||0,messages:[{role:'user',content:$('prompt').value}]})})
   .then(function(r){return r.json()}).then(function(d){var dt=(performance.now()-t0)/1000;acct();o.textContent=(d.content?d.content[0].text:(d.error&&d.error.message?d.error.message:JSON.stringify(d)))+(d.usage?'\n\n-- '+d.usage.output_tokens+' tokens in '+dt.toFixed(2)+' s = '+(d.usage.output_tokens/dt).toFixed(1)+' tok/s':'')})
   .catch(function(e){o.textContent='error: '+e})};
 </script></body></html>)HTML";

@@ -847,6 +847,7 @@ class Master {
   Json account_credit(const Json& b) { double er; { std::lock_guard<std::mutex> lk(mu_); er = policy_.earn_rate; } size_t n = 0; for (auto& [id, v] : b.get("credits").o) { double t = v.num() * er; const bool web = id.rfind("web:", 0) == 0; if (web) { std::lock_guard<std::mutex> lk(mu_); const double now = (double)time(nullptr); auto& w = web_earn_[id]; if (now - w.first > 3600) w = {now, 0.0}; t = std::max(0.0, std::min(t, kWebEarnPerHour - w.second)); w.second += t; if (web_earn_.size() > 50000) web_earn_.clear(); } if (t <= 0) continue; accounts_.credit(id, web ? "web" : id.rfind("key:", 0) == 0 ? "key" : "node", t); n++; } return Json::object().set("ok", true).set("accounts", (double)n); }
   // POST /admin/spend {"id", "tokens"}: tokens > 0 pays (ok false if the account holds less), tokens < 0 gives some back; POST /admin/account {"id"}: what the account holds
   Json account_spend(const Json& b) { const std::string id = b.get("id").s; const double t = b.get("tokens").num(); double rem = 0; bool ok = true; if (t > 0) ok = accounts_.spend(id, t, rem); else { accounts_.refund(id, -t); rem = accounts_.balance(id); } return Json::object().set("ok", ok).set("balance", rem); }
+  bool account_via_node(const Headers& h, Json& r) { const Asker w = identify(h); if (!(w.member && !w.bad && w.kind == Who::Node)) return false; Json q = Json::object(); q.set("id", w.key); r = account_get(q); r.set("account", net::disp(w.key)); r.set("via_node", true); return true; }
   Json account_get(const Json& b) { Account a; const std::string id = b.get("id").s; if (!accounts_.get(id, a)) return Json::object().set("ok", true).set("known", false).set("balance", 0.0); double pc, er; { std::lock_guard<std::mutex> lk(mu_); pc = policy_.prompt_cost; er = policy_.earn_rate; }
     return Json::object().set("ok", true).set("known", true).set("balance", a.balance).set("earned", a.earned).set("spent", a.spent).set("packages", (double)a.packages).set("requests", (double)a.requests).set("prompt_cost", pc).set("earn_rate", er); }
   std::string nodes_ledger() { return ledger_all().dump(); }
@@ -1074,7 +1075,9 @@ class Master {
       if (!pk.empty() && running && std::labs(auth::unix_now() - ts) <= 60 && crypto::verify_hex(pk, auth::assertion_message(id, ts, conn), sig)) { a.kind = Who::Node; a.key = id; a.member = true; return a; }
     }
     if (loop) { a.member = true; a.kind = owner_free_ ? Who::Unlimited : Who::Node; a.key = owner_free_ || host_node_.empty() ? "local" : host_node_; return a; }
-    if (lan_free_ && net::private_address(peer) && (via.empty() || net::private_address(via))) { a.member = true; a.kind = Who::Unlimited; a.key = "lan"; return a; }   // the owner's own network   // the operator of the machine that leads the swarm is not limited (nor is the owner)   // the machine that runs the leader: its own operator
+    if (net::private_address(peer) && (via.empty() || net::private_address(via))) {   // somebody on the owner's own network (the dashboard in the owner's browser): free with lan-free on, otherwise paid by the node that runs this leader, from what that node earned by training
+      if (lan_free_) { a.member = true; a.kind = Who::Unlimited; a.key = "lan"; return a; }
+      if (!host_node_.empty()) { a.member = true; a.kind = Who::Node; a.key = host_node_; return a; } }
     return a;   // not a member
   }
   static constexpr int kMaxActive = 256;   // sessions in flight before the leader says "later"
@@ -1579,7 +1582,7 @@ class DistBackend : public Backend {
     if (method == "POST" && path == "/admin/data/clear") { out = m_.data_clear().dump(); return true; }
     if (method == "POST" && path == "/admin/data/source") { try { int cd = 200; out = m_.data_source(Json::parse(body), cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
     if (method == "GET" && path == "/data/manifest") { out = m_.data_manifest(); return true; }
-    if (method == "GET" && path == "/account") { auto it = headers.find("x-swarm-web"); if (it == headers.end() || !net::valid_web_id(it->second)) { code = 400; out = "{\"error\":\"send your account ID in the X-Swarm-Web header\"}"; return true; } Json r = Json::object(); r.set("id", it->second); Json q = Json::object(); q.set("id", "web:" + it->second); out = m_.account_get(q).dump(); return true; }
+    if (method == "GET" && path == "/account") { auto it = headers.find("x-swarm-web"); if (it == headers.end()) { Json r; if (m_.account_via_node(headers, r)) { out = r.dump(); return true; } } if (it == headers.end() || !net::valid_web_id(it->second)) { code = 400; out = "{\"error\":\"send your account ID in the X-Swarm-Web header\"}"; return true; } Json r = Json::object(); r.set("id", it->second); Json q = Json::object(); q.set("id", "web:" + it->second); out = m_.account_get(q).dump(); return true; }
     if (method == "GET" && path == "/nodes/ledger") { out = m_.nodes_ledger(); return true; }
     if (method == "GET" && path == "/data/expertmap") { out = m_.expertmap(); return true; }
     if (method == "POST" && path == "/admin/update") { try { int cd = 200; out = m_.admin_update(body, cd).dump(); code = cd; } catch (std::exception& e) { code = 400; out = std::string("{\"ok\":false,\"message\":\"") + e.what() + "\"}"; } return true; }
