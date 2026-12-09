@@ -47,7 +47,7 @@ $T ctl 127.0.0.1:$P1 status | grep -q "^OWNER   key" && ok "ctl status says so: 
 echo; echo "== using the model is for the nodes of the swarm: no credential is needed on a machine that runs one"
 A=$($T ask "hello" --node 127.0.0.1:$P1 --max-tokens 20 --temperature 0 | head -c 100); [ -n "$A" ] && ok "ask through this machine's node needs no credential (the node vouches for its own operator)" || bad "ask does not work"
 C=$(curl -s -m 30 -o /dev/null -w '%{http_code}' http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 200 ] && ok "and so does a plain request to the leader from this machine (HTTP $C)" || bad "plain request: HTTP $C"
-C=$(curl -s -m 30 -o $D/resp.json -w '%{http_code}' -H "X-Swarm-Client: 10.9.8.7" http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 403 ] && ok "a client on a machine that runs no node is refused: HTTP $C - $(jget 'd["error"]["message"][:90]' < $D/resp.json)" || bad "a client of another machine: HTTP $C"
+C=$(curl -s -m 30 -o $D/resp.json -w '%{http_code}' -H "X-Swarm-Client: 203.0.113.9" http://$LEADER/v1/messages -d '{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'); [ "$C" = 403 ] && ok "a client on a machine that runs no node is refused: HTTP $C - $(jget 'd["error"]["message"][:90]' < $D/resp.json)" || bad "a client of another machine: HTTP $C"
 
 echo; echo "== administering needs the owner's signature (HTTP)"
 code() { curl -s -o $D/resp.json -w '%{http_code}' "$@"; }
