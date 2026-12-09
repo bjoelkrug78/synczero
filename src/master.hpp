@@ -862,6 +862,7 @@ class Master {
   void set_int8_every(double hours) { std::lock_guard<std::mutex> lk(mu_); const double v = std::max(0.005, std::min(hours, 24.0 * 30)) * 3600; if (v != int8_every_s_) { int8_every_s_ = v; dirty_ = true; log("int8 snapshots every %.2f h from now on", v / 3600.0); } }
   double int8_every_h() { std::lock_guard<std::mutex> lk(mu_); return int8_every_s_ / 3600.0; }
   bool int8_hold() {
+    static const bool no_int8 = getenv("SYNCZERO_NO_INT8") != nullptr; if (no_int8) return false;   // (no node makes int8 copies: nothing to wait for)
     std::lock_guard<std::mutex> lk(mu_); if (!int8_ || !training_.load() || gate_blocked_locked()) { int8_hold_since_ = 0; return false; } const double t = now();
     if (int8_hold_since_ > 0) { if (t - int8_hold_since_ > 900) { int8_hold_since_ = 0; int8_snap_at_ = t - int8_every_s_ + 7200; log("the int8 snapshot was not ready after 15 minutes: training goes on, the next try in 2 hours (do the nodes have room and write budget for the int8 copies?)"); return false; } return true; }
     if (int8_snap_at_ == 0 || t - int8_snap_at_ >= int8_every_s_) { int8_hold_since_ = t; log("int8 snapshot: the trainer holds still until every node has its int8 copy of this version"); return true; }
