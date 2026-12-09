@@ -1,3 +1,13 @@
+## synczero v0.9.4
+
+**Inference always runs on an int8 snapshot; the owner's browser can ask.**
+- **The int8 model is a snapshot of the float32 model, refreshed every 6 hours** (`synczero ctl serve int8-every HOURS`; shown by `ctl status` as `INT8`). The float32 model trains all the time. When the snapshot is older than the interval, the trainer holds still for a moment (at most 15 minutes, usually seconds), every node makes its int8 copy of that one version, the leader serves it, and training goes on. Before, int8 was served only when it was as new as the float32 model, which never happens while training goes on: a continuously training swarm (the Pi seed) never showed an int8 entry. A node now quantizes only a shard that has kept its version for 4 seconds, so no int8 copies are made (and no write budget is spent) while the training changes the shards every second. A snapshot made before step 100 is replaced after 5 minutes. With the quality gate on (`ctl int8gate`), int8 is served only while the last gate run approved it (it covers the snapshots that follow, until the next run).
+- **Questions from the owner's network are paid by the seed node**, from the tokens it earned by training (the dashboard shows that account). Before, the dashboard in your browser used a browser account of its own, which had earned nothing and stayed at 0. Browsers on the internet still use their own account (earned by the helper page).
+- Tests: `int8_snapshot_demo` (a first snapshot by itself, the trainer holds still, a newer snapshot later, the float32 model trains on, a question is answered meanwhile); `int8gate_demo` and `int8_demo` keep passing.
+- Not done / unknown: the Pi's DEAD/ALIVE flaps and the `master.txt.tmp` rename error in the log (a drive or load problem, not explained yet).
+
+---
+
 ## synczero v0.9.3
 
 **Token accounts: the loose ends, and protection against junk.**

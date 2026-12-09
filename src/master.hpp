@@ -754,6 +754,7 @@ class Master {
   long long stamp_of(const std::map<long long, long long>& m, long v) const { auto it = m.find(v); return it == m.end() ? 0 : it->second; }
   static long node_f32_(const Node& n) { long v = -1; for (auto& kv : n.shards) v = std::max(v, kv.second); return v; }
   static long node_q8_(const Node& n) { long v = -1; for (auto& kv : n.sets) for (long e : kv.second) if (q8::is_epoch(e)) v = std::max(v, q8::epoch_version(e)); return v; }
+  bool gate_blocked_locked() const { return gate_on_ && !(gate_res_.version >= 0 && gate_res_.ok); }   // with the quality gate on, int8 serves only while the last measurement approved it (it then covers the snapshots that follow, until the next measurement)
   void update_epoch_locked() {
     long best_f = -1, best_q = -1;
     if (training_) {
@@ -762,7 +763,7 @@ class Master {
     }
     if (int8_) {
       std::set<long> cq; for (auto& [nm, n] : nodes) if (alive(n)) for (auto& [s, vs] : n.sets) for (long e : vs) if (q8::is_epoch(e)) cq.insert(e);
-      for (auto it = cq.rbegin(); it != cq.rend(); ++it) { if (gate_on_ && gate_res_.version >= 0 && !gate_res_.ok) continue; if (epoch_complete_locked(*it)) { best_q = *it; break; } }
+      for (auto it = cq.rbegin(); it != cq.rend(); ++it) { if (gate_blocked_locked()) continue; if (epoch_complete_locked(*it)) { best_q = *it; break; } }
     }
     best_f_ = best_f; best_q_ = best_q; note_versions_locked();
     long best = best_f;
@@ -861,7 +862,7 @@ class Master {
   void set_int8_every(double hours) { std::lock_guard<std::mutex> lk(mu_); const double v = std::max(0.005, std::min(hours, 24.0 * 30)) * 3600; if (v != int8_every_s_) { int8_every_s_ = v; dirty_ = true; log("int8 snapshots every %.2f h from now on", v / 3600.0); } }
   double int8_every_h() { std::lock_guard<std::mutex> lk(mu_); return int8_every_s_ / 3600.0; }
   bool int8_hold() {
-    std::lock_guard<std::mutex> lk(mu_); if (!int8_ || !training_.load() || (gate_on_ && gate_res_.version >= 0 && !gate_res_.ok)) { int8_hold_since_ = 0; return false; } const double t = now();
+    std::lock_guard<std::mutex> lk(mu_); if (!int8_ || !training_.load() || gate_blocked_locked()) { int8_hold_since_ = 0; return false; } const double t = now();
     if (int8_hold_since_ > 0) { if (t - int8_hold_since_ > 900) { int8_hold_since_ = 0; int8_snap_at_ = t - int8_every_s_ + 7200; log("the int8 snapshot was not ready after 15 minutes: training goes on, the next try in 2 hours (do the nodes have room and write budget for the int8 copies?)"); return false; } return true; }
     if (int8_snap_at_ == 0 || t - int8_snap_at_ >= int8_every_s_) { int8_hold_since_ = t; log("int8 snapshot: the trainer holds still until every node has its int8 copy of this version"); return true; }
     return false; }
